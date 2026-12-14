@@ -49,7 +49,7 @@ use stratum_apps::{
     stratum_core::{
         binary_sv2::Str0255Owned,
         bitcoin::Target,
-        channels_sv2::{Vardiff, VardiffState, target::hash_rate_to_target},
+        channels_sv2::{VardiffState, target::hash_rate_to_target},
         mining_sv2::{CloseChannelOwned, SetNewPrevHashOwned},
         parsers_sv2::MiningOwned,
         stratum_translation::{
@@ -893,7 +893,7 @@ impl Sv1Server {
         // Increment vardiff counter for this downstream (only if vardiff is enabled)
         if self.config.downstream_difficulty_config.enable_vardiff {
             self.vardiff.with_mut(&message.downstream_id, |state| {
-                state.increment_shares_since_last_update();
+                state.increment_shares_since_last_update_at_target(&message.job_target);
             });
         }
 

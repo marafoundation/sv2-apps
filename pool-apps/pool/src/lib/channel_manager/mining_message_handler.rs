@@ -739,11 +739,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     )
                         .into()]
                 } else {
+                    let mut counted_target = None;
                     let validation =
                         downstream
                             .standard_channels
                             .with_mut(&channel_id, |standard_channel| {
                                 let mut messages: Vec<RouteMessageTo> = Vec::new();
+                                counted_target = Some(standard_channel.get_job_target(msg.job_id).copied().unwrap_or_else(|| *standard_channel.get_target()));
                                 let res = standard_channel.validate_share(msg.clone());
                                 match res {
                                     Ok(ShareValidationResult::Valid(share_hash)) => {
@@ -915,8 +917,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             });
                     match validation {
                         Some(validation) => {
-                            self.vardiff.with_mut(&vardiff_key, |vardiff| {
-                                vardiff.increment_shares_since_last_update()
+                            self.vardiff.with_mut(&vardiff_key, |vardiff| match counted_target {
+                                Some(t) => vardiff.increment_shares_since_last_update_at_target(&t),
+                                None => vardiff.increment_shares_since_last_update(),
                             });
                             validation?
                         }
@@ -1005,11 +1008,13 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         // here we have the UserIdentity TLV, so we can use it to enhance monitoring of
                         // individual miners in the future
                     }
+                    let mut counted_target = None;
                     let validation =
                         downstream
                             .extended_channels
                             .with_mut(&channel_id, |extended_channel| {
                                 let mut messages: Vec<RouteMessageTo> = Vec::new();
+                                counted_target = Some(extended_channel.get_job_target(msg.job_id).copied().unwrap_or_else(|| *extended_channel.get_target()));
                                 let res = extended_channel.validate_share(msg.clone());
                                 match res {
                                     Ok(ShareValidationResult::Valid(share_hash)) => {
@@ -1192,8 +1197,9 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             });
                     match validation {
                         Some(validation) => {
-                            self.vardiff.with_mut(&vardiff_key, |vardiff| {
-                                vardiff.increment_shares_since_last_update()
+                            self.vardiff.with_mut(&vardiff_key, |vardiff| match counted_target {
+                                Some(t) => vardiff.increment_shares_since_last_update_at_target(&t),
+                                None => vardiff.increment_shares_since_last_update(),
                             });
                             validation?
                         }

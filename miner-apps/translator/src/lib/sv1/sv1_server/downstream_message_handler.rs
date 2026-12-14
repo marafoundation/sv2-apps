@@ -344,6 +344,7 @@ impl Sv1Server {
                         extranonce2_len: job_context.extranonce2_len,
                         version_rolling_mask: data.version_rolling_mask,
                         job_version: Some(job.version.0),
+                        job_target: job_context.target,
                     }))
                 })
                 .map_err(TproxyError::shutdown)?
