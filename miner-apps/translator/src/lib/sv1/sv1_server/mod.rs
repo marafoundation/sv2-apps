@@ -227,6 +227,9 @@ impl MinerTelemetryState {
     }
 }
 
+/// Identifies one aggregate `UpdateChannel` within an upstream generation.
+type AggregatedUpdateKey = (u64, ChannelId, u32, [u8; 32]);
+
 /// SV1 server that handles connections from SV1 miners.
 ///
 /// This struct manages the SV1 server component of the translator, which:
@@ -252,7 +255,7 @@ pub struct Sv1Server {
     aggregated_job_mutation_time: SharedLock<Option<Instant>>,
     /// Last aggregate `UpdateChannel` sent in each generation, so an unchanged aggregate is not
     /// echoed back by the pool and turned into a per-miner `SetTarget` fan-out.
-    last_aggregated_update: SharedLock<Option<(u64, ChannelId, u32, [u8; 32])>>,
+    last_aggregated_update: SharedLock<Option<AggregatedUpdateKey>>,
     pub(crate) downstream_id_factory: Arc<AtomicUsize>,
     pub(crate) request_id_factory: Arc<AtomicU32>,
     pub(crate) downstreams: SharedMap<DownstreamId, Downstream>,

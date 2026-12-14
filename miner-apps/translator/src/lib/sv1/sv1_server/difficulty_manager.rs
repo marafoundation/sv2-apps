@@ -594,6 +594,12 @@ impl Sv1Server {
 
         self.send_to_channel_manager_in(epoch, (MiningOwned::UpdateChannel(update), None))
             .map_err(|e| {
+                // The send failed, so let the next identical aggregate try again.
+                let _ = self.last_aggregated_update.with(|last| {
+                    if *last == Some(key) {
+                        *last = None;
+                    }
+                });
                 error!("Failed to send aggregated UpdateChannel: {:?}", e);
                 TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
             })
