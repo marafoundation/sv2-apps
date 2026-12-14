@@ -23,5 +23,7 @@ default-members = [
     "miner-apps/translator",
 ]
 
+# Override dependencies with local paths
+# Temporary companion branch for fork integration tests.
 [patch."https://github.com/stratum-mining/stratum"]
 stratum-core = { git = "https://github.com/marafoundation/stratum", branch = "codex/vardiff-per-job-work" }
