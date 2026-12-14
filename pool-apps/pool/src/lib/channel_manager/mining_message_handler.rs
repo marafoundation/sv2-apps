@@ -745,8 +745,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             .standard_channels
                             .with_mut(&channel_id, |standard_channel| {
                                 let mut messages: Vec<RouteMessageTo> = Vec::new();
-                                counted_target = Some(standard_channel.get_job_target(msg.job_id).copied().unwrap_or_else(|| *standard_channel.get_target()));
                                 let res = standard_channel.validate_share(msg.clone());
+                                if res.is_ok() {
+                                    counted_target = standard_channel.get_job_target(msg.job_id).copied();
+                                }
                                 match res {
                                     Ok(ShareValidationResult::Valid(share_hash)) => {
                                         let share_accounting = standard_channel.get_share_accounting();
@@ -1014,8 +1016,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                             .extended_channels
                             .with_mut(&channel_id, |extended_channel| {
                                 let mut messages: Vec<RouteMessageTo> = Vec::new();
-                                counted_target = Some(extended_channel.get_job_target(msg.job_id).copied().unwrap_or_else(|| *extended_channel.get_target()));
                                 let res = extended_channel.validate_share(msg.clone());
+                                if res.is_ok() {
+                                    counted_target = extended_channel.get_job_target(msg.job_id).copied();
+                                }
                                 match res {
                                     Ok(ShareValidationResult::Valid(share_hash)) => {
                                         let share_accounting = extended_channel.get_share_accounting();

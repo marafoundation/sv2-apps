@@ -884,8 +884,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             let validation = downstream.standard_channels.with_mut(&channel_id, |standard_channel| {
                 let mut messages: Vec<RouteMessageTo> = vec![];
 
-                counted_target = Some(standard_channel.get_job_target(msg.job_id).copied().unwrap_or_else(|| *standard_channel.get_target()));
                 let res = standard_channel.validate_share(msg.clone());
+                if res.is_ok() {
+                    counted_target = standard_channel.get_job_target(msg.job_id).copied();
+                }
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;
                 match res {
@@ -1174,8 +1176,10 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
             let mut counted_target = None;
             let validation = downstream.extended_channels.with_mut(&channel_id, |extended_channel| {
                 let mut messages: Vec<RouteMessageTo> = vec![];
-                counted_target = Some(extended_channel.get_job_target(msg.job_id).copied().unwrap_or_else(|| *extended_channel.get_target()));
                 let res = extended_channel.validate_share(msg.clone());
+                if res.is_ok() {
+                    counted_target = extended_channel.get_job_target(msg.job_id).copied();
+                }
                 let mut is_downstream_share_valid = false;
                 let mut downstream_share_hash: Option<sha256d::Hash> = None;
                 match res {
