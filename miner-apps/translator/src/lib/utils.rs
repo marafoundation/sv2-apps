@@ -299,6 +299,8 @@ pub struct SubmitShareWithChannelId {
     pub version_rolling_mask: Option<HexU32Be>,
     /// The version field from the job, used for validation
     pub job_version: Option<u32>,
+    /// The target the share was validated against: the one that accompanied its job
+    pub job_target: Target,
 }
 
 /// Delimiter used to separate original job ID from keepalive mutation counter.
