@@ -255,11 +255,7 @@ impl Sv1Server {
             all_updates.len()
         );
 
-        self.send_to_channel_manager_in(epoch, (MiningOwned::UpdateChannel(update_channel), None))
-            .map_err(|e| {
-                error!("Failed to send aggregated UpdateChannel: {:?}", e);
-                TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
-            })
+        self.send_aggregated_update_channel_if_changed(epoch, update_channel)
     }
 
     #[allow(clippy::result_large_err)]
@@ -562,12 +558,43 @@ impl Sv1Server {
             }
         };
 
+        self.send_aggregated_update_channel_if_changed(epoch, update)
+    }
+
+    /// Sends an aggregate `UpdateChannel` unless this generation already sent the same one.
+    /// The pool answers every update with `SetTarget`; suppressing exact repeats avoids a
+    /// per-miner fan-out for state changes that did not alter the aggregate, such as a miner
+    /// disconnecting before its channel opened.
+    #[allow(clippy::result_large_err)]
+    fn send_aggregated_update_channel_if_changed(
+        &self,
+        epoch: u64,
+        update: UpdateChannelOwned,
+    ) -> TproxyResult<(), error::Sv1Server> {
+        let key = (
+            epoch,
+            update.channel_id,
+            update.nominal_hash_rate.to_bits(),
+            update.max_target.to_array(),
+        );
+        let changed = self
+            .last_aggregated_update
+            .with(|last| {
+                if *last == Some(key) {
+                    false
+                } else {
+                    *last = Some(key);
+                    true
+                }
+            })
+            .map_err(TproxyError::shutdown)?;
+        if !changed {
+            return Ok(());
+        }
+
         self.send_to_channel_manager_in(epoch, (MiningOwned::UpdateChannel(update), None))
             .map_err(|e| {
-                error!(
-                    "Failed to send UpdateChannel after downstream state change: {:?}",
-                    e
-                );
+                error!("Failed to send aggregated UpdateChannel: {:?}", e);
                 TproxyError::shutdown(TproxyErrorKind::ChannelErrorSender)
             })
     }
