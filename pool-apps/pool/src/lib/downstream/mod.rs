@@ -201,6 +201,44 @@ impl Downstream {
         }
     }
 
+    // A downstream with no connection behind it, for tests that need one registered with the
+    // channel manager.
+    #[cfg(test)]
+    pub(crate) fn for_test(downstream_id: DownstreamId) -> Self {
+        let (channel_manager_sender, _) = unbounded();
+        let (_, channel_manager_receiver) = unbounded();
+        let (downstream_sender, _) = unbounded();
+        let (_, downstream_receiver) = unbounded();
+        Downstream {
+            group_channel: SharedLock::new(
+                GroupChannel::new_for_pool(
+                    1,
+                    crate::channel_manager::FULL_EXTRANONCE_SIZE as usize,
+                    true,
+                    "test-pool".to_string(),
+                )
+                .expect("valid group channel"),
+            ),
+            extended_channels: SharedMap::new(),
+            standard_channels: SharedMap::new(),
+            channel_id_factory: Arc::new(AtomicU32::new(1)),
+            negotiated_extensions: SharedLock::new(vec![]),
+            payout_mode: SharedLock::new(None),
+            downstream_io: DownstreamIo {
+                channel_manager_sender,
+                channel_manager_receiver,
+                downstream_sender,
+                downstream_receiver,
+            },
+            downstream_id,
+            requires_standard_jobs: Arc::new(AtomicBool::new(false)),
+            requires_custom_work: Arc::new(AtomicBool::new(false)),
+            supported_extensions: vec![],
+            required_extensions: vec![],
+            downstream_connection_token: CancellationToken::new(),
+        }
+    }
+
     /// Starts the downstream loop.
     ///
     /// Responsibilities:

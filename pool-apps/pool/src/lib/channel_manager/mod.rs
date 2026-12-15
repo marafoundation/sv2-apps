@@ -58,6 +58,8 @@ mod mining_message_handler;
 #[cfg(test)]
 mod nominal_hash_rate_floor_tests;
 mod template_distribution_message_handler;
+#[cfg(test)]
+mod template_not_ready_tests;
 
 // Size of the static identifier for this pool server, placed at the start of the pool's
 // extranonce allocation. One byte covers up to 256 distinct pool servers.
