@@ -303,16 +303,21 @@ impl Sv1Server {
             let hashrate = downstream
                 .downstream_data
                 .with(|data| {
-                    data.channel_id.map(|_| {
-                        data.hashrate
-                            .expect("vardiff implies downstream must have a hashrate")
-                    })
+                    // Counted only once its channel is open AND it has finished SV1 setup
+                    // (subscribe and authorize). A miner that connects, configures or probes and
+                    // leaves never changes the aggregate, so it costs no UpdateChannel/SetTarget.
+                    data.channel_id
+                        .filter(|_| data.session_state.setup_complete())
+                        .map(|_| {
+                            data.hashrate
+                                .expect("vardiff implies downstream must have a hashrate")
+                        })
                 })
                 .map_err(TproxyError::shutdown)?;
 
             let Some(hashrate) = hashrate else {
                 trace!(
-                    "Excluding downstream {downstream_id} from aggregated UpdateChannel: channel is not open"
+                    "Excluding downstream {downstream_id} from aggregated UpdateChannel: channel not open or setup not complete"
                 );
                 return Ok(());
             };

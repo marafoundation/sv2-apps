@@ -1593,6 +1593,7 @@ impl Sv1Server {
         match response {
             Ok(Some(response_msg)) => {
                 debug!("Down: Sending Sv1 message to downstream: {}", response_msg);
+                let accepted = accepts_request(&response_msg);
                 // Counted here, where the answer is final: sv1_api rejects some submits (an
                 // unauthorized worker, a wrong extranonce2 size) before they reach this server.
                 #[cfg(feature = "monitoring")]
@@ -1611,7 +1612,9 @@ impl Sv1Server {
                         TproxyError::disconnect(TproxyErrorKind::ChannelErrorSender, downstream_id)
                     })?;
 
-                if let Some(setup_request) = setup_request {
+                // Only an accepted subscribe or authorize advances setup, so a rejected authorize
+                // never counts the miner in the aggregate.
+                if let Some(setup_request) = setup_request.filter(|_| accepted) {
                     let setup_just_completed =
                         self.with_registered_downstream(downstream_id, |downstream| {
                             downstream
@@ -1642,6 +1645,24 @@ impl Sv1Server {
                                     downstream_id,
                                 )
                             })?;
+                        // The aggregate counts a miner only once its setup is complete, so this is
+                        // the moment it joins. An answer that runs queued setup messages refreshes
+                        // again afterwards; that repeat is identical and is not sent.
+                        // A failed refresh is logged, as on disconnect: it must not fail the
+                        // miner's own setup.
+                        if self.mode.is_aggregated()
+                            && self.config.downstream_difficulty_config.enable_vardiff
+                            && !self.hold.reattaching.load(Ordering::Acquire)
+                        {
+                            if let Err(e) =
+                                self.send_update_channel_on_downstream_state_change().await
+                            {
+                                error!(
+                                    "Failed to send UpdateChannel after downstream {} completed setup: {:?}",
+                                    downstream_id, e
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1978,8 +1999,22 @@ impl Sv1Server {
                         // next vardiff update. A re-attach refreshes it once, when its held miners
                         // have been answered, or at the next vardiff tick
                         // if that takes longer.
+                        // Only a miner that has finished setup counts in the aggregate, so the
+                        // open changes it only if the queued setup completed just now (that
+                        // completion already refreshed; this repeat is identical and is not
+                        // sent). A miner still in setup, such as a probe, refreshes nothing.
+                        let counted = self
+                            .downstreams
+                            .with(&downstream_id, |downstream| {
+                                downstream
+                                    .downstream_data
+                                    .with(|d| d.session_state.setup_complete())
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(false);
                         if self.mode.is_aggregated()
                             && vardiff_enabled
+                            && counted
                             && !self.hold.reattaching.load(Ordering::Acquire)
                         {
                             self.send_update_channel_on_downstream_state_change()
@@ -2384,6 +2419,17 @@ impl Sv1Server {
             .sv1_server_to_downstream_sender
             .remove(&downstream_id);
 
+        // Read before removal: only a downstream the aggregate counted (channel open and setup
+        // complete) changes it by leaving. A probe or a miner that never finished setup does not.
+        let was_counted = self
+            .downstreams
+            .with(&downstream_id, |downstream| {
+                downstream
+                    .downstream_data
+                    .with(|d| d.channel_id.is_some() && d.session_state.setup_complete())
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
         let current_downstream = self.downstreams.remove(&downstream_id);
         self.request_id_to_downstream_id
             .retain(|_, id| *id != downstream_id);
@@ -2393,8 +2439,8 @@ impl Sv1Server {
                 "🔌 Downstream: {downstream_id} disconnected and removed from sv1 server downstreams"
             );
             // In aggregated mode, send UpdateChannel to reflect the new state (only if vardiff
-            // enabled)
-            if self.config.downstream_difficulty_config.enable_vardiff {
+            // enabled and the downstream was part of the aggregate)
+            if self.config.downstream_difficulty_config.enable_vardiff && was_counted {
                 if let Err(e) = self.send_update_channel_on_downstream_state_change_in(epoch) {
                     error!(
                         "Failed to send UpdateChannel after downstream {} disconnect: {:?}",
@@ -2746,6 +2792,12 @@ impl Sv1Server {
     }
 }
 
+/// Whether an SV1 answer accepts the request it answers: no error and a result other than
+/// `false` (a rejected mining.authorize answers `result: false`).
+fn accepts_request(response: &json_rpc::Response) -> bool {
+    response.error.is_none() && response.result != serde_json::Value::Bool(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2900,6 +2952,20 @@ mod tests {
             .insert(downstream_id, sv1_server_sender);
 
         (sv1_server_receiver, downstream_sv1_receiver)
+    }
+
+    /// Marks a registered test miner as having finished SV1 setup (subscribe and authorize), so
+    /// the aggregate counts it once its channel is open.
+    fn mark_setup_complete(server: &Sv1Server, downstream_id: DownstreamId) {
+        server
+            .downstreams
+            .with(&downstream_id, |downstream| {
+                downstream
+                    .downstream_data
+                    .with(|data| data.session_state = Sv1SessionState::Ready)
+                    .unwrap()
+            })
+            .unwrap();
     }
 
     fn message_from_server_event(event: Sv1ServerEvent) -> json_rpc::Message {
@@ -4128,7 +4194,9 @@ mod tests {
             mode,
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
+        mark_setup_complete(&server, 1);
         register_test_downstream(&server, 2, None, 100.0, false);
+        mark_setup_complete(&server, 2);
 
         server
             .send_update_channel_on_downstream_state_change()
@@ -4156,6 +4224,7 @@ mod tests {
             mode,
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
+        mark_setup_complete(&server, 1);
 
         server
             .send_update_channel_on_downstream_state_change()
@@ -4218,29 +4287,124 @@ mod tests {
         updates
     }
 
-    // Pins today's scope (review of #43): a miner that only sends mining.configure still opens a
-    // channel, so its connect and its disconnect each change the aggregate. A gate that counts a
-    // miner only once subscribe and authorize are done would make this zero.
+    fn count_updates(from_server: &Receiver<(MiningOwned, Option<ShareOrigin>)>) -> usize {
+        std::iter::from_fn(|| from_server.try_recv().ok())
+            .filter(|(message, _)| matches!(message, MiningOwned::UpdateChannel(_)))
+            .count()
+    }
+
+    const CONFIGURE: &str = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":2}]}"#;
+    const SUBSCRIBE: &str = r#"{"id":2,"method":"mining.subscribe","params":["miner/1.0"]}"#;
+    const AUTHORIZE: &str = r#"{"id":3,"method":"mining.authorize","params":["worker",""]}"#;
+
+    // A miner that only sends mining.configure opens a channel but never finishes setup, so its
+    // connect and disconnect leave the aggregate unchanged and send nothing upstream.
     #[tokio::test]
-    async fn a_configure_only_connect_and_disconnect_sends_two_aggregate_updates() {
+    async fn a_configure_only_connect_and_disconnect_sends_no_aggregate_update() {
         let (server, to_server, from_server) = vardiff_server(true);
         let (_events, _responses) =
             register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
-        let configure = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":2}]}"#;
 
         let mut updates =
-            aggregate_updates_for(&server, &to_server, &from_server, &[configure]).await;
+            aggregate_updates_for(&server, &to_server, &from_server, &[CONFIGURE]).await;
         server.handle_downstream_disconnect(7).await.unwrap();
-        while let Ok((message, _)) = from_server.try_recv() {
-            if matches!(message, MiningOwned::UpdateChannel(_)) {
-                updates += 1;
-            }
-        }
+        updates += count_updates(&from_server);
 
+        assert_eq!(updates, 0);
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_only_client_sends_no_aggregate_update() {
+        let (server, to_server, from_server) = vardiff_server(true);
+        let (_events, _responses) =
+            register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
+
+        let mut updates =
+            aggregate_updates_for(&server, &to_server, &from_server, &[CONFIGURE, SUBSCRIBE]).await;
+        server.handle_downstream_disconnect(7).await.unwrap();
+        updates += count_updates(&from_server);
+
+        assert_eq!(updates, 0);
+    }
+
+    // A miner joins the aggregate exactly once, when subscribe and authorize have both been
+    // answered (in either order), and leaving it is one more update.
+    #[tokio::test]
+    async fn a_miner_joins_the_aggregate_once_its_setup_completes_in_either_order() {
+        for sequence in [
+            [CONFIGURE, SUBSCRIBE, AUTHORIZE],
+            [CONFIGURE, AUTHORIZE, SUBSCRIBE],
+        ] {
+            let (server, to_server, from_server) = vardiff_server(true);
+            let (_events, _responses) =
+                register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
+
+            let joined = aggregate_updates_for(&server, &to_server, &from_server, &sequence).await;
+            assert_eq!(joined, 1, "one update when setup completes ({sequence:?})");
+
+            server.handle_downstream_disconnect(7).await.unwrap();
+            assert_eq!(count_updates(&from_server), 1, "one update when it leaves");
+        }
+    }
+
+    // Non-aggregated mode has no aggregate: the gate changes nothing there.
+    /// The vardiff tick's aggregate leaves out a miner whose channel is open but whose setup is
+    /// not complete, as connect and disconnect do.
+    #[tokio::test]
+    async fn the_vardiff_tick_leaves_an_open_but_incomplete_miner_out_of_the_aggregate() {
+        let (server, _to_server, from_server) = vardiff_server(true);
+        let _complete = register_test_downstream(&server, 7, Some(9), 100.0, false);
+        mark_setup_complete(&server, 7);
+        let _incomplete = register_test_downstream(&server, 8, Some(10), 100.0, false);
+        // Both estimates change on this tick.
+        set_test_vardiff_shares(&server, 7, 1_000);
+        set_test_vardiff_shares(&server, 8, 1_000);
+
+        server.handle_vardiff_updates().await.unwrap();
+
+        let Ok((MiningOwned::UpdateChannel(update), _)) = from_server.try_recv() else {
+            panic!("expected the aggregate update");
+        };
+        let complete_hashrate = read_test_data(&server, 7, |data| data.hashrate.unwrap());
+        assert!(complete_hashrate > 100.0, "7's estimate changed");
         assert_eq!(
-            updates, 2,
-            "one update when the channel opens, one when it closes"
+            update.nominal_hash_rate, complete_hashrate,
+            "only the miner that finished setup is counted"
         );
+        assert!(from_server.is_empty());
+    }
+
+    /// Only an accepted subscribe or authorize advances setup: a rejected mining.authorize
+    /// (`result: false`) never makes a miner count in the aggregate. This translator accepts every
+    /// authorize today, so the rejection is built directly.
+    #[test]
+    fn a_rejected_authorize_does_not_advance_setup() {
+        let authorize = client_to_server::Authorize {
+            id: 3,
+            name: "worker".to_string(),
+            password: String::new(),
+        };
+        assert!(accepts_request(&authorize.clone().respond(true)));
+        assert!(!accepts_request(&authorize.respond(false)));
+    }
+
+    #[tokio::test]
+    async fn non_aggregated_setup_and_disconnect_send_no_aggregate_update() {
+        let (server, to_server, from_server) = vardiff_server(false);
+        let (_events, _responses) =
+            register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
+
+        let mut updates = aggregate_updates_for(
+            &server,
+            &to_server,
+            &from_server,
+            &[CONFIGURE, SUBSCRIBE, AUTHORIZE],
+        )
+        .await;
+        server.handle_downstream_disconnect(7).await.unwrap();
+        updates += count_updates(&from_server);
+
+        assert_eq!(updates, 0);
     }
 
     #[tokio::test]
@@ -4257,6 +4421,7 @@ mod tests {
             mode,
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
+        mark_setup_complete(&server, 1);
         server
             .send_update_channel_on_downstream_state_change()
             .await
@@ -4264,6 +4429,8 @@ mod tests {
         assert!(channel_manager_receiver.try_recv().is_ok());
 
         register_test_downstream(&server, 2, Some(2), 200.0, false);
+
+        mark_setup_complete(&server, 2);
         server
             .send_update_channel_on_downstream_state_change()
             .await
@@ -4290,7 +4457,9 @@ mod tests {
             mode,
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
+        mark_setup_complete(&server, 1);
         register_test_downstream(&server, 2, None, 100.0, false);
+        mark_setup_complete(&server, 2);
         let target = hash_rate_to_target(100.0, 5.0).unwrap();
 
         server
@@ -4319,7 +4488,9 @@ mod tests {
             mode,
         );
         register_test_downstream(&server, 1, Some(1), Hashrate::MAX, false);
+        mark_setup_complete(&server, 1);
         register_test_downstream(&server, 2, Some(2), Hashrate::MAX, false);
+        mark_setup_complete(&server, 2);
 
         server
             .send_update_channel_on_downstream_state_change()
@@ -4348,7 +4519,9 @@ mod tests {
             mode,
         );
         register_test_downstream(&server, 1, Some(1), 100.0, false);
+        mark_setup_complete(&server, 1);
         register_test_downstream(&server, 2, None, 100.0, false);
+        mark_setup_complete(&server, 2);
         assert!(!server.vardiff.contains_key(&2));
 
         server
@@ -7133,8 +7306,10 @@ mod tests {
         server.config.upstream_loss_hold_secs = 60;
         let _events = events;
         connect(&server).await;
-        register_test_downstream(&server, 7, Some(9), 100.0, false);
-        register_test_downstream(&server, 8, Some(10), 100.0, false);
+        for (downstream_id, channel_id) in [(7, 9), (8, 10)] {
+            register_test_downstream(&server, downstream_id, Some(channel_id), 100.0, false);
+            mark_setup_complete(&server, downstream_id);
+        }
         end_generation(&server).await;
         connect(&server).await;
         assert!(server.hold.reattaching.load(Ordering::Acquire));
@@ -7170,16 +7345,20 @@ mod tests {
         );
 
         server.send_pending_channel_opens().await.unwrap();
-        assert!(matches!(
-            from_server.try_recv(),
-            Ok((MiningOwned::UpdateChannel(_), _))
-        ));
+        let Ok((MiningOwned::UpdateChannel(update), _)) = from_server.try_recv() else {
+            panic!("expected the aggregate refresh that ends the re-attach");
+        };
+        assert_eq!(
+            update.nominal_hash_rate, 200.0,
+            "both re-attached miners are counted"
+        );
         assert!(from_server.is_empty());
         assert!(!server.has_pending_channel_opens());
     }
 
     /// A holding server with vardiff on whose generation has just ended, leaving `held` miners
-    /// held, ids from 1.
+    /// held, ids from 1. They had finished setup, so each counts in the aggregate again once its
+    /// channel is reopened.
     async fn server_holding_miners(
         aggregated: bool,
         held: DownstreamId,
@@ -7197,6 +7376,7 @@ mod tests {
                 100.0,
                 false,
             );
+            mark_setup_complete(&server, downstream_id);
         }
         end_generation(&server).await;
         (server, from_server)
@@ -7276,6 +7456,7 @@ mod tests {
         server.send_pending_channel_opens().await.unwrap();
         let _ = sent_opens(&from_server);
         register_test_downstream(&server, 50, Some(50), 100.0, false);
+        mark_setup_complete(&server, 50);
         assert!(server.vardiff.is_empty());
         assert!(server.hold.reattaching.load(Ordering::Acquire));
 
