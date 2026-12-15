@@ -17,9 +17,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
+        # macOS only on push to mara-0.9: the fork rarely gets hosted macOS runners, so on
+        # pull requests the macOS jobs were cancelled ("not acquired by Runner") after a
+        # ~15 min wait, showing as failures. Production images are Linux.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
