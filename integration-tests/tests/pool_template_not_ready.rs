@@ -500,3 +500,43 @@ async fn connection_made_in_the_window_does_not_stop_the_pool() {
     client.assert_extended_opened(1).await;
     scenario.pool.shutdown().await;
 }
+
+// Connections made continuously while blocks are found are set up concurrently with template
+// distribution, some of them while a future template is being distributed. None of them may
+// stop the Pool, which keeps moving its channels to each new tip.
+#[tokio::test]
+async fn connections_made_while_blocks_are_found_do_not_stop_the_pool() {
+    let scenario = Scenario::start().await;
+    let pool_addr = scenario.pool_addr;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connector = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut connections = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match TcpStream::connect(pool_addr).await {
+                    Ok(stream) => {
+                        // Dropped right away: setting it up is what matters here.
+                        let _ = create_upstream(stream).await;
+                        connections += 1;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+            connections
+        })
+    };
+
+    for _ in 0..5 {
+        scenario.close_window().await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let connections = connector.await.unwrap();
+    assert!(connections > 0, "no connection was made");
+
+    scenario.assert_pool_accepts_connections().await;
+    let client = Client::connect("after-the-blocks", scenario.pool_addr).await;
+    client.send(open_extended_channel(1)).await;
+    client.assert_extended_opened(1).await;
+    scenario.pool.shutdown().await;
+}
