@@ -239,6 +239,12 @@ impl Downstream {
         }
     }
 
+    // Closes a downstream that is not started, ending the connection tasks `new` spawned.
+    pub(crate) fn close(&self) {
+        self.downstream_connection_token.cancel();
+        self.downstream_io.close();
+    }
+
     /// Starts the downstream loop.
     ///
     /// Responsibilities:

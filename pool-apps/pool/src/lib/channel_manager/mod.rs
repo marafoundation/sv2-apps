@@ -262,6 +262,47 @@ impl ChannelManager {
         })
     }
 
+    // Whether the template handler distributed a future template that `downstream` did not get,
+    // because the downstream was not registered yet. `bootstrapped_from` is the template its
+    // group channel was bootstrapped from. To be called once the downstream is registered: the
+    // template handler caches a template before distributing it, so a template cached later is
+    // distributed to the downstream as well.
+    fn missed_future_template(
+        &self,
+        downstream: &Downstream,
+        bootstrapped_from: Option<u64>,
+    ) -> bool {
+        let latest = match self
+            .last_future_template
+            .with(|template| template.as_ref().map(|t| t.template_id))
+        {
+            Ok(Some(latest)) => latest,
+            Ok(None) => return false,
+            Err(e) => {
+                error!(error = ?e, "Failed to read the cached future template");
+                return true;
+            }
+        };
+        if bootstrapped_from == Some(latest) {
+            return false;
+        }
+        // The template reached the group channel if it holds its future job, or already its
+        // active job when the template's prev-hash was handled too.
+        match downstream.group_channel.with(|group| {
+            group.get_future_job_id_from_template_id(latest).is_none()
+                && group
+                    .get_active_job()
+                    .and_then(|job| job.get_origin().template_id())
+                    != Some(latest)
+        }) {
+            Ok(missed) => missed,
+            Err(e) => {
+                error!(error = ?e, "Failed to read a downstream's group channel");
+                true
+            }
+        }
+    }
+
     // The nominal hashrate a channel is opened or updated with: the declared rate, raised to
     // the configured floor. Logs once per call when the floor applies.
     fn effective_nominal_hash_rate(
@@ -474,6 +515,11 @@ impl ChannelManager {
                                         }
                                     };
 
+                                    // Read before the downstream is registered, while only this task sees it.
+                                    let bootstrapped_from = group_channel
+                                        .get_active_job()
+                                        .and_then(|job| job.get_origin().template_id());
+
                                     let (channel_manager_sender, channel_manager_receiver) = unbounded();
 
                                     let downstream = Downstream::new(
@@ -494,6 +540,17 @@ impl ChannelManager {
                                         .insert(downstream_id, channel_manager_sender);
 
                                     this.downstreams.insert(downstream_id, downstream.clone());
+
+                                    // Template distribution only reaches registered downstreams.
+                                    if this.missed_future_template(&downstream, bootstrapped_from) {
+                                        warn!(
+                                            downstream_id,
+                                            "Disconnecting downstream: a future template arrived while it was being set up"
+                                        );
+                                        this.remove_downstream(downstream_id);
+                                        downstream.close();
+                                        return;
+                                    }
 
                                     downstream
                                         .start(
