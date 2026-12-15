@@ -7,16 +7,23 @@ use stratum_apps::stratum_core::{
 };
 
 use stratum_apps::stratum_core::{
-    bitcoin::Amount, channels_sv2::outputs::deserialize_outputs,
+    bitcoin::Amount,
+    channels_sv2::{
+        outputs::deserialize_outputs,
+        server::error::{ExtendedChannelError, GroupChannelError, StandardChannelError},
+    },
     handlers_sv2::HandleTemplateDistributionMessagesFromServerOwnedAsync,
-    mining_sv2::SetNewPrevHashOwned as SetNewPrevHashMp, parsers_sv2::Tlv,
+    mining_sv2::SetNewPrevHashOwned as SetNewPrevHashMp,
+    parsers_sv2::Tlv,
     template_distribution_sv2::SetNewPrevHashOwned as SetNewPrevHashTdp,
 };
+use stratum_apps::utils::types::DownstreamId;
 use tracing::{info, warn};
 
 use crate::{
     channel_manager::{ChannelManager, RouteMessageTo},
-    error::{self, PoolError, PoolErrorKind},
+    downstream::Downstream,
+    error::{self, Action, PoolError, PoolErrorKind},
 };
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -216,7 +223,9 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
             .map_err(PoolError::shutdown)?;
 
         let mut messages: Vec<RouteMessageTo> = vec![];
-        self.downstreams.try_for_each(|downstream_id, downstream| {
+        let mut set_new_prev_hash_for = |downstream_id: DownstreamId,
+                                         downstream: &Downstream|
+         -> Result<(), Self::Error> {
             // If downstream requires custom work, skip template handling entirely
             // (see https://github.com/stratum-mining/sv2-apps/issues/55).
             if downstream.requires_custom_work.load(Ordering::SeqCst) {
@@ -233,18 +242,30 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                     // state.
                     group_channel
                         .on_set_new_prev_hash(msg.clone())
-                        .map_err(|e| {
-                            tracing::error!("Error while adding new prev hash to group channel");
-                            PoolError::shutdown(e)
+                        .map_err(|e| match e {
+                            GroupChannelError::TemplateIdNotFound => {
+                                PoolError::disconnect(e, downstream_id)
+                            }
+                            e => {
+                                tracing::error!(
+                                    "Error while adding new prev hash to group channel"
+                                );
+                                PoolError::shutdown(e)
+                            }
                         })?;
                     // Did SetupConnection have the REQUIRES_STANDARD_JOBS flag set?
                     // If not, and the group channel is not empty, we need to send the
                     // SetNewPrevHash message to the group channel.
                     if !requires_standard_jobs && !group_channel.is_empty() {
-                        let active_job_id = group_channel
-                            .get_active_job()
-                            .expect("active job must exist")
-                            .get_job_id();
+                        // No active job means the group channel recovered from a prev-hash
+                        // whose template it never got, which concerns only this downstream.
+                        let Some(active_job) = group_channel.get_active_job() else {
+                            return Err(PoolError::disconnect(
+                                PoolErrorKind::JobNotFound,
+                                downstream_id,
+                            ));
+                        };
+                        let active_job_id = active_job.get_job_id();
                         downstream_messages.push(
                             (
                                 downstream_id,
@@ -268,9 +289,14 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
             downstream.extended_channels.try_for_each_mut(|channel_id, channel| {
                 channel
                     .on_set_new_prev_hash(msg.clone())
-                    .map_err(|e| {
-                        tracing::error!("Error while adding new prev hash to extended channel: {channel_id:?} {e:?}");
-                        PoolError::shutdown(e)
+                    .map_err(|e| match e {
+                        ExtendedChannelError::TemplateIdNotFound => {
+                            PoolError::disconnect(e, downstream_id)
+                        }
+                        e => {
+                            tracing::error!("Error while adding new prev hash to extended channel: {channel_id:?} {e:?}");
+                            PoolError::shutdown(e)
+                        }
                     })
             })?;
 
@@ -281,16 +307,24 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
                 // state.
                 channel
                     .on_set_new_prev_hash(msg.clone())
-                    .map_err(|e| {
-                        tracing::error!("Error while adding new prev hash to standard channel: {channel_id:?} {e:?}");
-                        PoolError::shutdown(e)
+                    .map_err(|e| match e {
+                        StandardChannelError::TemplateIdNotFound => {
+                            PoolError::disconnect(e, downstream_id)
+                        }
+                        e => {
+                            tracing::error!("Error while adding new prev hash to standard channel: {channel_id:?} {e:?}");
+                            PoolError::shutdown(e)
+                        }
                     })?;
                 // Did SetupConnection have the REQUIRES_STANDARD_JOBS flag set?
                 // If yes, we need to send the SetNewPrevHash message to each standard
                 // channel.
                 if requires_standard_jobs {
                     let Some(active_job) = channel.get_active_job() else {
-                        return Err(PoolError::shutdown(PoolErrorKind::JobNotFound));
+                        return Err(PoolError::disconnect(
+                            PoolErrorKind::JobNotFound,
+                            downstream_id,
+                        ));
                     };
                     let active_job_id = active_job.get_job_id();
                     downstream_messages.push(
@@ -312,7 +346,31 @@ impl HandleTemplateDistributionMessagesFromServerOwnedAsync for ChannelManager {
 
             messages.extend(downstream_messages);
             Ok(())
+        };
+        // Downstreams whose channels hold no job for the template this prev-hash activates, which
+        // concerns only them: one set up from the previous template while the latest future
+        // template was being distributed never received it.
+        let mut stale_downstreams = Vec::new();
+        self.downstreams.try_for_each(|downstream_id, downstream| {
+            match set_new_prev_hash_for(downstream_id, downstream) {
+                Err(PoolError {
+                    action: Action::Disconnect(stale),
+                    ..
+                }) if stale == downstream_id => {
+                    stale_downstreams.push(downstream_id);
+                    Ok(())
+                }
+                result => result,
+            }
         })?;
+        for downstream_id in stale_downstreams {
+            warn!(
+                downstream_id,
+                template_id = msg.template_id,
+                "Disconnecting downstream: it has no job for the template the new prev-hash activates"
+            );
+            self.remove_downstream(downstream_id);
+        }
 
         for message in messages {
             // A send can only fail if the receiver side of the channel is closed.
