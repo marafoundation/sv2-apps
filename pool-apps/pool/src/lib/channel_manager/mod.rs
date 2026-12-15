@@ -240,6 +240,26 @@ impl ChannelManager {
         Ok(channel_manager)
     }
 
+    // A new channel is built from the cached future template and activated with the cached
+    // prev-hash, so it can only be set up once the prev-hash names that template. Between a
+    // future `NewTemplate` and its `SetNewPrevHash` the two disagree, and a channel opened then
+    // would fail to activate; the open is refused instead and the miner can retry.
+    #[allow(clippy::result_large_err)]
+    fn template_not_ready(&self) -> PoolResult<bool, error::ChannelManager> {
+        let future_template_id = self
+            .last_future_template
+            .with(|template| template.as_ref().map(|t| t.template_id))
+            .map_err(PoolError::shutdown)?;
+        let prev_hash_template_id = self
+            .last_new_prev_hash
+            .with(|prev_hash| prev_hash.as_ref().map(|p| p.template_id))
+            .map_err(PoolError::shutdown)?;
+        Ok(match (future_template_id, prev_hash_template_id) {
+            (Some(template), Some(prev_hash)) => template != prev_hash,
+            _ => false,
+        })
+    }
+
     // The nominal hashrate a channel is opened or updated with: the declared rate, raised to
     // the configured floor. Logs once per call when the floor applies.
     fn effective_nominal_hash_rate(
