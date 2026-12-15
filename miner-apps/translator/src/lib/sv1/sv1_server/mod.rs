@@ -1120,6 +1120,8 @@ impl Sv1Server {
             // Set after a failed accept() to pause accepting until this instant, while the other
             // arms keep relaying for downstreams that are already connected.
             let mut accept_retry_at: Option<tokio::time::Instant> = None;
+            // Which of upstream and miner messages goes first when both are ready.
+            let mut upstream_turn = true;
             loop {
                 // Generation events are handled by this loop only, and every arm below yields
                 // only before it reads anything: all its sends are on unbounded channels. So an
@@ -1181,7 +1183,17 @@ impl Sv1Server {
                         }
                     }
                     _ = open_timeout_timer.tick(), if !self.open_requested_at.is_empty() => {
-                        self.expire_channel_opens(Instant::now());
+                        // Answers already queued in the channel manager receiver have arrived;
+                        // process them before deciding that an open is unanswered. Otherwise a
+                        // slow main loop asks its miners to reconnect for an answer it already
+                        // has, adding more opens to the backlog.
+                        if let LoopControl::Break = self
+                            .sweep_channel_opens(first_target, Instant::now(), &cancellation_token)
+                            .await
+                        {
+                            self.cleanup();
+                            break;
+                        }
                     }
                     _ = channel_open_timer.tick(), if self.has_pending_channel_opens() => {
                         if let Err(e) = self.send_pending_channel_opens().await {
@@ -1219,6 +1231,21 @@ impl Sv1Server {
                     }
                     _ = tokio::time::sleep_until(accept_retry_at.unwrap_or_else(tokio::time::Instant::now)), if accept_retry_at.is_some() => {
                         accept_retry_at = None;
+                    }
+                    // Upstream and miner messages take turns (see relay_one_message). Accept is
+                    // polled after them: new sockets wait while there is work for the miners
+                    // already connected.
+                    (context, res) = self.relay_one_message(first_target, &mut upstream_turn) => {
+                        if let Err(e) = res {
+                            if let LoopControl::Break = self.handle_error_action(
+                                context,
+                                &e,
+                                &cancellation_token,
+                            ).await {
+                                self.cleanup();
+                                break;
+                            }
+                        }
                     }
                     result = accept(&listener), if accept_retry_at.is_none() => {
                         match result {
@@ -1282,32 +1309,6 @@ impl Sv1Server {
                                 // fails again. Pause accepting so the loop neither spins nor floods the log,
                                 // without sleeping here, which would also stall the arms below.
                                 accept_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(100));
-                            }
-                        }
-                    }
-                    res = self.handle_downstream_message() => {
-                        if let Err(e) = res {
-                            if let LoopControl::Break = self.handle_error_action(
-                                "Sv1Server::handle_downstream_message",
-                                &e,
-                                &cancellation_token,
-                            ).await {
-                                self.cleanup();
-                                break;
-                            }
-                        }
-                    }
-                    res = self.handle_upstream_message(
-                        first_target,
-                    ) => {
-                        if let Err(e) = res {
-                            if let LoopControl::Break = self.handle_error_action(
-                                "Sv1Server::handle_upstream_message",
-                                &e,
-                                &cancellation_token,
-                            ).await {
-                                self.cleanup();
-                                break;
                             }
                         }
                     }
@@ -1431,6 +1432,7 @@ impl Sv1Server {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
+    #[cfg(test)]
     async fn handle_downstream_message(&self) -> TproxyResult<(), error::Sv1Server> {
         let (downstream_id, downstream_message) = self
             .sv1_server_io
@@ -1438,7 +1440,17 @@ impl Sv1Server {
             .recv()
             .await
             .map_err(TproxyError::shutdown)?;
+        self.handle_miner_message(downstream_id, downstream_message)
+            .await
+    }
 
+    /// Processes one message from a miner. Kept separate from the receive so
+    /// [`Sv1Server::relay_one_message`] can choose which queue to read first.
+    async fn handle_miner_message(
+        &self,
+        downstream_id: DownstreamId,
+        downstream_message: json_rpc::Message,
+    ) -> TproxyResult<(), error::Sv1Server> {
         let (channel_id, subscribed, opening, held) =
             match self.with_registered_downstream(downstream_id, |downstream| {
                 downstream
@@ -1809,6 +1821,7 @@ impl Sv1Server {
     /// # Returns
     /// * `Ok(())` - Message processed successfully
     /// * `Err(TproxyError)` - Error processing the message
+    #[cfg(test)]
     async fn handle_upstream_message(
         &self,
         first_target: Target,
@@ -1819,7 +1832,73 @@ impl Sv1Server {
             .recv()
             .await
             .map_err(TproxyError::shutdown)?;
+        self.handle_upstream_mining_message(first_target, message)
+            .await
+    }
 
+    /// Waits for the next upstream message (jobs, channel-open answers, SetTarget) or miner
+    /// message (shares, setup) and processes it, returning the error context with the result.
+    ///
+    /// The two queues take turns: when both have messages, the one that did not go last goes
+    /// first, so neither can starve the other under load. `upstream_turn` holds whose turn it
+    /// is; it is updated as soon as a message is received, before any processing. The only await
+    /// before that is the receive, which is cancel safe.
+    async fn relay_one_message(
+        &self,
+        first_target: Target,
+        upstream_turn: &mut bool,
+    ) -> (&'static str, TproxyResult<(), error::Sv1Server>) {
+        enum Received {
+            Upstream(Result<MiningOwned, async_channel::RecvError>),
+            Miner(Result<(DownstreamId, json_rpc::Message), async_channel::RecvError>),
+        }
+        let upstream = &self.sv1_server_io.channel_manager_receiver;
+        let miners = &self.sv1_server_io.downstream_to_sv1_server_receiver;
+        let received = if *upstream_turn {
+            tokio::select! {
+                biased;
+                message = upstream.recv() => Received::Upstream(message),
+                message = miners.recv() => Received::Miner(message),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                message = miners.recv() => Received::Miner(message),
+                message = upstream.recv() => Received::Upstream(message),
+            }
+        };
+        *upstream_turn = matches!(received, Received::Miner(_));
+        match received {
+            Received::Upstream(message) => (
+                "Sv1Server::handle_upstream_message",
+                match message.map_err(TproxyError::shutdown) {
+                    Ok(message) => {
+                        self.handle_upstream_mining_message(first_target, message)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                },
+            ),
+            Received::Miner(message) => (
+                "Sv1Server::handle_downstream_message",
+                match message.map_err(TproxyError::shutdown) {
+                    Ok((downstream_id, message)) => {
+                        self.handle_miner_message(downstream_id, message).await
+                    }
+                    Err(e) => Err(e),
+                },
+            ),
+        }
+    }
+
+    /// Processes one upstream mining message. Kept separate from the receive so the open-timeout
+    /// sweep can first process answers that have already arrived but are still queued: an answer
+    /// sitting in the channel is not an unanswered open.
+    async fn handle_upstream_mining_message(
+        &self,
+        first_target: Target,
+        message: MiningOwned,
+    ) -> TproxyResult<(), error::Sv1Server> {
         match message {
             MiningOwned::OpenExtendedMiningChannelSuccess(m) => {
                 debug!(
@@ -2122,6 +2201,93 @@ impl Sv1Server {
         }
 
         Ok(())
+    }
+
+    /// Whether a generation event is waiting for the main loop's generation arm.
+    fn generation_event_pending(&self) -> bool {
+        self.generation_control
+            .as_ref()
+            .is_some_and(|control| !control.events.is_empty())
+    }
+
+    /// Processes the upstream messages that had already arrived when the open-timeout sweep
+    /// started, so an answer queued behind other upstream traffic is not expired as unanswered.
+    ///
+    /// - Bounded: it takes at most the messages queued at the start. Anything that arrives while
+    ///   it runs waits for the main loop, so a busy upstream cannot keep the sweep (and the loop)
+    ///   here.
+    /// - Stops at a generation boundary: if a generation event is pending, the rest is left for
+    ///   the main loop, whose generation arm is polled first. No message after the boundary is
+    ///   handled in the context of the generation that ended.
+    /// - Every error goes through [`Sv1Server::handle_error_action`] as the main loop's upstream
+    ///   arm would handle it. A log-only error does not stop the drain, and a fallback, disconnect
+    ///   or shutdown is acted on even after an earlier log-only error.
+    async fn drain_pending_upstream_messages(
+        &self,
+        first_target: Target,
+        cancellation_token: &CancellationToken,
+    ) -> LoopControl {
+        self.drain_pending_upstream_messages_with(first_target, cancellation_token, || {})
+            .await
+    }
+
+    /// [`Sv1Server::drain_pending_upstream_messages`], calling `after_each` after every message
+    /// it handles. Tests use it to enqueue upstream messages while the drain runs.
+    async fn drain_pending_upstream_messages_with(
+        &self,
+        first_target: Target,
+        cancellation_token: &CancellationToken,
+        mut after_each: impl FnMut(),
+    ) -> LoopControl {
+        let queued = self.sv1_server_io.channel_manager_receiver.len();
+        for _ in 0..queued {
+            if self.generation_event_pending() {
+                break;
+            }
+            let Ok(message) = self.sv1_server_io.channel_manager_receiver.try_recv() else {
+                break;
+            };
+            let result = self
+                .handle_upstream_mining_message(first_target, message)
+                .await;
+            after_each();
+            if let Err(e) = result {
+                if let LoopControl::Break = self
+                    .handle_error_action(
+                        "Sv1Server::drain_pending_upstream_messages",
+                        &e,
+                        cancellation_token,
+                    )
+                    .await
+                {
+                    return LoopControl::Break;
+                }
+            }
+        }
+        LoopControl::Continue
+    }
+
+    /// Processes answers that have already arrived, then expires the opens that are still
+    /// genuinely unanswered. An error from one queued message never skips the expiry pass, so a
+    /// lost answer still times out in a reconnect storm full of unknown-request answers. The
+    /// expiry is skipped only when a generation event is pending: that generation's opens are
+    /// cleared by [`Sv1Server::clear_generation_state`], and the next sweep runs after it.
+    async fn sweep_channel_opens(
+        &self,
+        first_target: Target,
+        now: Instant,
+        cancellation_token: &CancellationToken,
+    ) -> LoopControl {
+        if let LoopControl::Break = self
+            .drain_pending_upstream_messages(first_target, cancellation_token)
+            .await
+        {
+            return LoopControl::Break;
+        }
+        if !self.generation_event_pending() {
+            self.expire_channel_opens(now);
+        }
+        LoopControl::Continue
     }
 
     /// Disconnects the SV1 miner whose dedicated SV2 channel was closed by the upstream.
@@ -6470,6 +6636,281 @@ mod tests {
         assert!(downstream.was_asked_to_reconnect());
         assert!(server.request_id_to_downstream_id.is_empty());
         assert!(server.open_requested_at.is_empty());
+    }
+
+    /// The open request a fresh downstream 7 sends: (server, to_server, from_server, events,
+    /// request_id, downstream).
+    async fn open_requested_for_7() -> (
+        Sv1Server,
+        Sender<MiningOwned>,
+        Receiver<(MiningOwned, Option<ShareOrigin>)>,
+        Sender<GenerationEvent>,
+        u32,
+        Downstream,
+    ) {
+        let (server, to_server, from_server, events) = server_with_generation_control(false);
+        connect(&server).await;
+        let (miner_events, wire) =
+            register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
+        // Keep the miner's channels open for the test's lifetime.
+        std::mem::forget((miner_events, wire));
+        server.handle_open_channel_request(7).await.unwrap();
+        let request_id = match from_server.try_recv() {
+            Ok((MiningOwned::OpenExtendedMiningChannel(open), _)) => open.request_id,
+            other => panic!("expected the channel open, got {other:?}"),
+        };
+        let downstream = server.downstreams.get_cloned(&7).unwrap();
+        (
+            server,
+            to_server,
+            from_server,
+            events,
+            request_id,
+            downstream,
+        )
+    }
+
+    fn open_success(request_id: u32, channel_id: ChannelId, target: Target) -> MiningOwned {
+        MiningOwned::OpenExtendedMiningChannelSuccess(OpenExtendedMiningChannelSuccessOwned {
+            request_id,
+            channel_id,
+            target: target.to_le_bytes().into(),
+            extranonce_size: 4,
+            extranonce_prefix: vec![0; 4].try_into().unwrap(),
+            group_channel_id: 0,
+        })
+    }
+
+    /// An answer to a request this server does not know: a log-only `RequestIdNotFound`.
+    fn unknown_request_error(request_id: u32) -> MiningOwned {
+        MiningOwned::OpenMiningChannelError(OpenMiningChannelErrorOwned {
+            request_id,
+            error_code: ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED
+                .try_into()
+                .unwrap(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_answer_already_queued_is_not_expired_as_unanswered() {
+        let (server, to_server, _from_server, _events, request_id, downstream) =
+            open_requested_for_7().await;
+        let first_target = Target::from_le_bytes([0xff; 32]);
+
+        // The answer has arrived from the upstream, but the main loop has not processed it yet.
+        to_server
+            .send(open_success(request_id, 9, first_target))
+            .await
+            .unwrap();
+        let control = server
+            .sweep_channel_opens(
+                first_target,
+                Instant::now() + CHANNEL_OPEN_TIMEOUT,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(control, LoopControl::Continue));
+        assert!(!downstream.was_asked_to_reconnect());
+        assert!(server.request_id_to_downstream_id.is_empty());
+        assert!(server.open_requested_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bad_upstream_message_does_not_leave_a_later_answer_unprocessed() {
+        let (server, to_server, _from_server, _events, request_id, downstream) =
+            open_requested_for_7().await;
+        let first_target = Target::from_le_bytes([0xff; 32]);
+
+        to_server.send(unknown_request_error(999)).await.unwrap();
+        to_server
+            .send(open_success(request_id, 9, first_target))
+            .await
+            .unwrap();
+        let control = server
+            .sweep_channel_opens(
+                first_target,
+                Instant::now() + CHANNEL_OPEN_TIMEOUT,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        // The log-only error does not stop the drain: the answer behind it was processed.
+        assert!(matches!(control, LoopControl::Continue));
+        assert!(!downstream.was_asked_to_reconnect());
+        assert!(server.request_id_to_downstream_id.is_empty());
+        assert!(server.open_requested_at.is_empty());
+    }
+
+    // A log-only error in the drain does not skip the expiry pass.
+    #[tokio::test]
+    async fn an_unknown_answer_ahead_of_an_unanswered_open_does_not_stop_its_expiry() {
+        let (server, to_server, _from_server, _events, _request_id, downstream) =
+            open_requested_for_7().await;
+        let first_target = Target::from_le_bytes([0xff; 32]);
+
+        // Only an answer to some other, unknown request is queued; 7's open is truly unanswered.
+        to_server.send(unknown_request_error(999)).await.unwrap();
+        let control = server
+            .sweep_channel_opens(
+                first_target,
+                Instant::now() + CHANNEL_OPEN_TIMEOUT,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(control, LoopControl::Continue));
+        assert!(
+            downstream.was_asked_to_reconnect(),
+            "the unanswered open still expires"
+        );
+        assert!(server.open_requested_at.is_empty());
+    }
+
+    // A shutdown error after a log-only error in the same drain is acted on.
+    #[tokio::test]
+    async fn a_shutdown_after_a_log_only_error_in_the_same_drain_is_acted_on() {
+        let (server, to_server, from_server, _events, _request_id, _downstream) =
+            open_requested_for_7().await;
+        let first_target = Target::from_le_bytes([0xff; 32]);
+
+        to_server.send(unknown_request_error(999)).await.unwrap();
+        // A success for an unknown request on an unrouted channel makes the server release that
+        // channel upstream; with the channel manager gone, that send fails with a shutdown error.
+        to_server
+            .send(open_success(998, 77, first_target))
+            .await
+            .unwrap();
+        from_server.close();
+        let token = CancellationToken::new();
+        let control = server
+            .sweep_channel_opens(first_target, Instant::now(), &token)
+            .await;
+
+        assert!(matches!(control, LoopControl::Break));
+        assert!(token.is_cancelled(), "the shutdown was acted on");
+    }
+
+    // The drain takes only what was queued when the sweep started: messages that arrive while it
+    // runs are left for the main loop, so a continuous upstream flood cannot keep it there.
+    #[tokio::test]
+    async fn the_sweep_drain_leaves_messages_that_arrive_during_it_for_the_main_loop() {
+        let (server, to_server, _from_server, _events, _request_id, _downstream) =
+            open_requested_for_7().await;
+        let first_target = Target::from_le_bytes([0xff; 32]);
+        const QUEUED: u32 = 100;
+        const ARRIVING: u32 = 50;
+        for id in 0..QUEUED {
+            to_server
+                .send(unknown_request_error(10_000 + id))
+                .await
+                .unwrap();
+        }
+
+        // One more message arrives after each of the first ARRIVING handled by the drain.
+        let mut arrived = 0;
+        let control = server
+            .drain_pending_upstream_messages_with(first_target, &CancellationToken::new(), || {
+                if arrived < ARRIVING {
+                    to_server
+                        .try_send(unknown_request_error(20_000 + arrived))
+                        .unwrap();
+                    arrived += 1;
+                }
+            })
+            .await;
+
+        assert!(matches!(control, LoopControl::Continue));
+        assert_eq!(arrived, ARRIVING);
+        assert_eq!(
+            server.sv1_server_io.channel_manager_receiver.len(),
+            ARRIVING as usize,
+            "every message that arrived during the drain is still queued"
+        );
+    }
+
+    // A pending generation event stops the drain, so nothing queued after the boundary is handled
+    // before the main loop's generation arm, and the old generation's opens are not expired by
+    // this sweep.
+    #[tokio::test]
+    async fn a_pending_generation_event_stops_the_sweep_drain() {
+        let (server, to_server, _from_server, events, request_id, downstream) =
+            open_requested_for_7().await;
+        let first_target = Target::from_le_bytes([0xff; 32]);
+
+        events
+            .send(GenerationEvent::Ended { drained: None })
+            .await
+            .unwrap();
+        to_server
+            .send(open_success(request_id, 9, first_target))
+            .await
+            .unwrap();
+        let control = server
+            .sweep_channel_opens(
+                first_target,
+                Instant::now() + CHANNEL_OPEN_TIMEOUT,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(control, LoopControl::Continue));
+        assert_eq!(
+            server.sv1_server_io.channel_manager_receiver.len(),
+            1,
+            "the message after the boundary is left for the main loop"
+        );
+        assert!(!downstream.was_asked_to_reconnect());
+        assert!(
+            !server.open_requested_at.is_empty(),
+            "expiry waits for the generation arm"
+        );
+    }
+
+    // When both queues have messages, the upstream and the miners take turns: a miner's share is
+    // answered within two turns however much upstream traffic is queued ahead of it.
+    #[tokio::test]
+    async fn a_share_is_answered_within_two_turns_of_a_busy_upstream() {
+        let first_target = Target::from_le_bytes([0xff; 32]);
+        for mut upstream_turn in [true, false] {
+            let (server, to_server, _from_server) = server_with_channels(false);
+            let (_events, responses) =
+                register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
+            for id in 0..10 {
+                to_server
+                    .send(unknown_request_error(10_000 + id))
+                    .await
+                    .unwrap();
+            }
+            // Answered at once (code 25: not subscribed), without any upstream round trip.
+            server
+                .sv1_server_io
+                .downstream_to_sv1_server_sender
+                .send((
+                    7,
+                    serde_json::from_str(
+                        r#"{"id":1,"method":"mining.submit","params":["worker","job","00000000","00000001","00000000"]}"#,
+                    )
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+
+            for _ in 0..2 {
+                let _ = server
+                    .relay_one_message(first_target, &mut upstream_turn)
+                    .await;
+            }
+
+            let Ok(json_rpc::Message::ErrorResponse(response)) = responses.try_recv() else {
+                panic!("the share was not answered within two turns");
+            };
+            assert_eq!(response.id, 1);
+            assert!(
+                server.sv1_server_io.channel_manager_receiver.len() >= 9,
+                "at most one upstream message went before the share"
+            );
+        }
     }
 
     #[tokio::test]
