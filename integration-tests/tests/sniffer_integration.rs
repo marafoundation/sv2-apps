@@ -139,3 +139,53 @@ async fn test_sniffer_wait_for_message_type_with_remove() {
     );
     pool.shutdown().await;
 }
+
+// A gated `IgnoreMessage` forwards matching messages until it is armed, then ignores only as many
+// as it was armed with.
+#[tokio::test]
+async fn test_sniffer_gated_ignore_message() {
+    start_tracing();
+    let (tp, tp_addr) = start_template_provider(None, DifficultyLevel::Low);
+    let (ignore_set_new_prev_hash, gate) = IgnoreMessage::gated(
+        MessageDirection::ToDownstream,
+        MESSAGE_TYPE_SET_NEW_PREV_HASH,
+    );
+    let (sniffer, sniffer_addr) = start_sniffer(
+        "",
+        tp_addr,
+        false,
+        vec![ignore_set_new_prev_hash.into()],
+        None,
+    );
+    let (pool, _, _) = start_pool(sv2_tp_config(sniffer_addr), vec![], vec![], false).await;
+
+    // disarmed, the gate lets the initial SetNewPrevHash through
+    sniffer
+        .wait_for_message_type_and_clean_queue(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_SET_NEW_PREV_HASH,
+        )
+        .await;
+    assert_eq!(gate.remaining(), 0);
+
+    // armed for one message, the gate ignores the SetNewPrevHash of the next block...
+    gate.arm(1);
+    tp.generate_blocks(1);
+    gate.wait_until_consumed(std::time::Duration::from_secs(30))
+        .await;
+    assert!(!sniffer.has_message_type(
+        MessageDirection::ToDownstream,
+        MESSAGE_TYPE_SET_NEW_PREV_HASH
+    ));
+
+    // ...and forwards the one after that
+    tp.generate_blocks(1);
+    sniffer
+        .wait_for_message_type(
+            MessageDirection::ToDownstream,
+            MESSAGE_TYPE_SET_NEW_PREV_HASH,
+        )
+        .await;
+    assert_eq!(gate.remaining(), 0);
+    pool.shutdown().await;
+}
