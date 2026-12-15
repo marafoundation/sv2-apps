@@ -4173,6 +4173,76 @@ mod tests {
         );
     }
 
+    /// Sends `wire` from miner 7, answers its channel open if one was requested, and returns how
+    /// many aggregate `UpdateChannel`s reached the channel manager meanwhile.
+    async fn aggregate_updates_for(
+        server: &Sv1Server,
+        to_server: &Sender<MiningOwned>,
+        from_server: &Receiver<(MiningOwned, Option<ShareOrigin>)>,
+        wires: &[&str],
+    ) -> usize {
+        let mut updates = 0;
+        let target = hash_rate_to_target(100.0, 5.0).unwrap();
+        for wire in wires {
+            receive_request(server, serde_json::from_str(wire).unwrap())
+                .await
+                .unwrap();
+            while let Ok((message, _)) = from_server.try_recv() {
+                match message {
+                    MiningOwned::OpenExtendedMiningChannel(open) => {
+                        to_server
+                            .send(MiningOwned::OpenExtendedMiningChannelSuccess(
+                                OpenExtendedMiningChannelSuccessOwned {
+                                    request_id: open.request_id,
+                                    channel_id: 9,
+                                    target: target.to_le_bytes().into(),
+                                    extranonce_size: 4,
+                                    extranonce_prefix: vec![1, 2, 3, 4].try_into().unwrap(),
+                                    group_channel_id: 0,
+                                },
+                            ))
+                            .await
+                            .unwrap();
+                        server.handle_upstream_message(target).await.unwrap();
+                    }
+                    MiningOwned::UpdateChannel(_) => updates += 1,
+                    _ => {}
+                }
+            }
+        }
+        while let Ok((message, _)) = from_server.try_recv() {
+            if matches!(message, MiningOwned::UpdateChannel(_)) {
+                updates += 1;
+            }
+        }
+        updates
+    }
+
+    // Pins today's scope (review of #43): a miner that only sends mining.configure still opens a
+    // channel, so its connect and its disconnect each change the aggregate. A gate that counts a
+    // miner only once subscribe and authorize are done would make this zero.
+    #[tokio::test]
+    async fn a_configure_only_connect_and_disconnect_sends_two_aggregate_updates() {
+        let (server, to_server, from_server) = vardiff_server(true);
+        let (_events, _responses) =
+            register_test_downstream_with_sv1_receiver(&server, 7, None, 100.0, false);
+        let configure = r#"{"id":1,"method":"mining.configure","params":[["version-rolling"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":2}]}"#;
+
+        let mut updates =
+            aggregate_updates_for(&server, &to_server, &from_server, &[configure]).await;
+        server.handle_downstream_disconnect(7).await.unwrap();
+        while let Ok((message, _)) = from_server.try_recv() {
+            if matches!(message, MiningOwned::UpdateChannel(_)) {
+                updates += 1;
+            }
+        }
+
+        assert_eq!(
+            updates, 2,
+            "one update when the channel opens, one when it closes"
+        );
+    }
+
     #[tokio::test]
     async fn a_changed_aggregate_is_sent_again() {
         let (channel_manager_sender, channel_manager_receiver) = unbounded();
