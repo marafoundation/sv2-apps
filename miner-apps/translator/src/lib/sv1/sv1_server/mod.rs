@@ -49,7 +49,7 @@ use std::{
 use stratum_apps::monitoring::{MinerTelemetry, MinerTelemetryStatus};
 use stratum_apps::{
     channel_utils::ReceiverCleanup,
-    network_helpers::sv1_connection::{ConnectionSV1, Sv1ReadLimits},
+    network_helpers::sv1_connection::ConnectionSV1,
     stratum_core::{
         binary_sv2::Str0255Owned,
         bitcoin::Target,
@@ -1264,7 +1264,7 @@ impl Sv1Server {
                                 let connection = ConnectionSV1::new_with_limits(
                                     stream,
                                     connection_token.clone(),
-                                    Sv1ReadLimits::untrusted_peer(),
+                                    self.config.sv1_read_limits(),
                                 ).await;
                                 let downstream_id = self.downstream_id_factory.fetch_add(1, Ordering::Relaxed);
                                 let (sv1_server_sender, sv1_server_receiver) = async_channel::unbounded();

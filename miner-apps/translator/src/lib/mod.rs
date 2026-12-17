@@ -99,6 +99,10 @@ impl TranslatorSv2 {
     ///    termination.
     pub async fn start(&self) -> Result<(), TproxyErrorKind> {
         info!("Starting Translator Proxy...");
+        if let Err(e) = self.config.validate() {
+            self.mark_stopped();
+            return Err(e);
+        }
         self.config.warn_about_ignored_settings();
 
         let runtime = match TranslatorRuntime::<Init>::new(self.clone()) {
@@ -419,5 +423,19 @@ mod tests {
             translator.start().await,
             Err(TproxyErrorKind::CouldNotInitiateSystem)
         ));
+    }
+
+    /// A setting that would cut off every miner stops the translator before it connects anywhere.
+    #[tokio::test(start_paused = true)]
+    async fn start_rejects_an_invalid_config() {
+        let mut translator = translator(0);
+        let mut config = translator.config.clone();
+        config.sv1_max_line_length = Some(1);
+        translator.config = config;
+        assert!(matches!(
+            translator.start().await,
+            Err(TproxyErrorKind::InvalidConfig(_))
+        ));
+        assert!(!translator.is_alive.load(Ordering::Acquire));
     }
 }
