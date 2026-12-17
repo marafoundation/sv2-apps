@@ -411,6 +411,11 @@ the next upstream may accept the same request. When the miner or the configurati
 failure instead, the miner fails again after reconnecting and causes another fallback, as tProxy
 trusts the miners connected to it (see [Trust Model](#trust-model)).
 
+The exception is an open refused with `template-not-ready`: the upstream holds a new template but
+not yet the prev-hash that activates it, which arrives within milliseconds. tProxy sends the same
+open to the same upstream again after 50, 100, 200 and 400 ms, and falls back only if it is still
+refused after that.
+
 An upstream can also ask tProxy to move with `Reconnect`, for example before maintenance. tProxy
 disconnects its miners as for a fallback, then connects to the requested host and port with the
 same authority key and user identity, so the request can only point to another server of the same

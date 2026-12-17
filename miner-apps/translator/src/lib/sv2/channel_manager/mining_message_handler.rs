@@ -2,7 +2,8 @@ use crate::{
     error::{self, TproxyError, TproxyErrorKind, TproxyResult},
     sv2::channel_manager::{
         AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES, AGGREGATED_TPROXY_MAX_CHANNELS, ChannelManager,
-        NON_AGGREGATED_TPROXY_MAX_CHANNELS, PendingChannelRequest, max_target::UpstreamMaxTarget,
+        ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY, NON_AGGREGATED_TPROXY_MAX_CHANNELS,
+        PendingChannelRequest, TEMPLATE_NOT_READY_RETRY_DELAYS, max_target::UpstreamMaxTarget,
     },
     utils::{AGGREGATED_CHANNEL_ID, AggregatedState, aggregated_upstream_user_identity},
 };
@@ -72,6 +73,7 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         m: OpenExtendedMiningChannelSuccessOwned,
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
+        self.upstream_open_requests.remove(&m.request_id);
         // Retrieve the pending channel request data.
         // Both aggregated and non-aggregated modes store data in pending_downstream_channels, keyed
         // by request_id, so the lookup is identical for both.
@@ -446,6 +448,11 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
     /// user identity policy, and the next upstream may accept the same request. Rejecting only
     /// the affected miner was considered and not adopted, as tProxy trusts its miners; see
     /// "Upstream Fallback" in the README.
+    ///
+    /// A `template-not-ready` refusal is the exception: the upstream only lacks the prev-hash of
+    /// its latest template, which it gets within milliseconds. The same request is sent again to
+    /// the same upstream after each of [`TEMPLATE_NOT_READY_RETRY_DELAYS`], and only a refusal
+    /// after the last one falls back.
     async fn handle_open_mining_channel_error(
         &mut self,
         _server_id: Option<usize>,
@@ -453,6 +460,29 @@ impl HandleMiningMessagesFromServerOwnedAsync for ChannelManager {
         _tlv_fields: Option<&[Tlv]>,
     ) -> Result<(), Self::Error> {
         warn!("Received: {}", m);
+        if m.error_code.as_utf8_or_hex() == ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY {
+            let retry = self
+                .upstream_open_requests
+                .with_mut(&m.request_id, |(open, retries)| {
+                    TEMPLATE_NOT_READY_RETRY_DELAYS
+                        .get(usize::from(*retries))
+                        .map(|&delay| {
+                            *retries += 1;
+                            (open.clone(), *retries, delay)
+                        })
+                })
+                .flatten();
+            if let Some((open, attempt, delay)) = retry {
+                info!(
+                    request_id = m.request_id,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "Upstream has no prev-hash for its latest template yet; opening again"
+                );
+                return self.send_open_upstream_after(open, delay);
+            }
+        }
+        self.upstream_open_requests.remove(&m.request_id);
         Err(TproxyError::fallback(
             TproxyErrorKind::OpenMiningChannelError,
         ))
