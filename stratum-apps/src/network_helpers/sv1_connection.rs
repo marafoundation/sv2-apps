@@ -59,8 +59,86 @@ impl ConnectionState {
 
 const MAX_LINE_LENGTH: usize = 1 << 16;
 
+/// Limits applied to the lines read from the other side of a [`ConnectionSV1`].
+///
+/// A line is decoded into a `serde_json::Value` tree that can be many times larger than the
+/// line, and stays in memory until the message is handled. A peer that cannot be trusted, such
+/// as a miner connecting to a proxy, should therefore be read with
+/// [`Sv1ReadLimits::untrusted_peer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sv1ReadLimits {
+    /// Longest line accepted; a longer one closes the connection.
+    pub max_line_length: usize,
+    /// Most JSON structural characters (`[`, `{`, `,`, `:` outside strings) a line may contain
+    /// before it is decoded; a denser line closes the connection. `None` disables the check.
+    pub max_structural_tokens: Option<usize>,
+}
+
+impl Default for Sv1ReadLimits {
+    fn default() -> Self {
+        Self {
+            max_line_length: MAX_LINE_LENGTH,
+            max_structural_tokens: None,
+        }
+    }
+}
+
+impl Sv1ReadLimits {
+    /// Limits for lines from a peer that cannot be trusted. Requests sent by SV1 clients are well
+    /// below both: a mining.configure carrying every extension, `info.*` included, is about 400
+    /// bytes and 26 structural characters, a mining.submit 12. Within these limits a line
+    /// decodes to a few tens of KB at most.
+    pub const fn untrusted_peer() -> Self {
+        Self {
+            max_line_length: 4 * 1024,
+            max_structural_tokens: Some(64),
+        }
+    }
+}
+
+// Whether `line` holds more than `budget` JSON structural characters outside of strings.
+fn exceeds_structural_tokens(line: &str, budget: usize) -> bool {
+    let mut count = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in line.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' | b',' | b':' => {
+                count += 1;
+                if count > budget {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl ConnectionSV1 {
     pub async fn new(stream: TcpStream, cancellation_token: CancellationToken) -> Self {
+        Self::new_with_limits(stream, cancellation_token, Sv1ReadLimits::default()).await
+    }
+
+    /// Like [`ConnectionSV1::new`], reading with the given [`Sv1ReadLimits`].
+    pub async fn new_with_limits(
+        stream: TcpStream,
+        cancellation_token: CancellationToken,
+        limits: Sv1ReadLimits,
+    ) -> Self {
+        let peer = stream.peer_addr().ok();
         let (read_half, write_half) = stream.into_split();
         let (sender_incoming, receiver_incoming) = unbounded();
         let (sender_outgoing, receiver_outgoing) = unbounded();
@@ -81,7 +159,7 @@ impl ConnectionSV1 {
                     trace!("ConnectionSV1: received cancellation signal.");
                     connection_state.close();
                 }
-                _ = Self::run_reader(buffer_read_half, sender_incoming.clone()) => {
+                _ = Self::run_reader(buffer_read_half, sender_incoming.clone(), limits, peer) => {
                     trace!("Reader task exited. Closing writer sender.");
                     connection_state.close();
                 }
@@ -101,10 +179,27 @@ impl ConnectionSV1 {
     async fn run_reader(
         reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
         sender: Sender<json_rpc::Message>,
+        limits: Sv1ReadLimits,
+        peer: Option<std::net::SocketAddr>,
     ) {
-        let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
+        let mut lines = FramedRead::new(
+            reader,
+            LinesCodec::new_with_max_length(limits.max_line_length),
+        );
         while let Some(result) = lines.next().await {
             match result {
+                Ok(line)
+                    if limits
+                        .max_structural_tokens
+                        .is_some_and(|budget| exceeds_structural_tokens(&line, budget)) =>
+                {
+                    warn!(
+                        ?peer,
+                        line_length = line.len(),
+                        "Closing SV1 connection: line has too many JSON structural characters"
+                    );
+                    break;
+                }
                 Ok(line) => match serde_json::from_str::<json_rpc::Message>(&line) {
                     Ok(msg) => {
                         // + 1: the newline LinesCodec strips.
@@ -123,7 +218,7 @@ impl ConnectionSV1 {
                     }
                 },
                 Err(e) => {
-                    error!("Error reading from stream: {e:?}");
+                    error!(?peer, "Error reading from stream: {e:?}");
                     break;
                 }
             }
@@ -242,5 +337,143 @@ mod tests {
                 panic!("Unexpected message type");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    use super::*;
+
+    // Lines as sent by SV1 miners and proxies, including every mining.configure extension.
+    const CLIENT_LINES: &[&str] = &[
+        r#"{"id":1,"method":"mining.configure","params":[["version-rolling","minimum-difficulty","subscribe-extranonce","info"],{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":16,"minimum-difficulty.value":2048,"info.connection-url":"stratum+tcp://pool.example:3333","info.hw-version":"Antminer S21 Pro","info.sw-version":"Antminer S21 Pro/Wed Jul 31 2024 (v1.0)","info.hw-id":"0123456789abcdef"}]}"#,
+        r#"{"id":2,"method":"mining.subscribe","params":["bmminer/2.0.0/Antminer S21 Pro/234000","f4a1c3e2"]}"#,
+        r#"{"id":3,"method":"mining.authorize","params":["account.worker-01:with,odd{chars}[]","x"]}"#,
+        r#"{"id":4,"method":"mining.extranonce.subscribe","params":[]}"#,
+        r#"{"id":5,"method":"mining.suggest_difficulty","params":[8192]}"#,
+        r#"{"id":6,"method":"mining.submit","params":["account.worker-01","1a2b","0000000000000000","66b2a1c4","a3f1d27e","1fffe000"]}"#,
+        r#"{"id":7,"result":true,"error":null}"#,
+    ];
+
+    // A line of small nested values: about 100 times its size once decoded.
+    fn dense_line(len: usize) -> String {
+        let mut line =
+            String::from(r#"{"id":1,"method":"mining.configure","params":[["version-rolling"]"#);
+        while line.len() + 10 < len {
+            line.push_str(r#",{"":0}"#);
+        }
+        line.push_str("]}");
+        line
+    }
+
+    #[test]
+    fn client_lines_are_within_the_untrusted_peer_limits() {
+        let limits = Sv1ReadLimits::untrusted_peer();
+        for line in CLIENT_LINES {
+            assert!(line.len() < limits.max_line_length, "{line}");
+            assert!(
+                !exceeds_structural_tokens(line, limits.max_structural_tokens.unwrap()),
+                "{line}"
+            );
+            serde_json::from_str::<json_rpc::Message>(line).expect("client line decodes");
+        }
+    }
+
+    #[test]
+    fn structural_characters_inside_strings_are_not_counted() {
+        let line = format!(
+            r#"{{"id":1,"method":"mining.authorize","params":["{}","x"]}}"#,
+            "[{,:".repeat(200)
+        );
+        assert!(!exceeds_structural_tokens(&line, 64));
+        // An escaped quote does not end the string.
+        let escaped = format!(
+            r#"{{"id":1,"method":"m","params":["\"{}"]}}"#,
+            ",".repeat(200)
+        );
+        assert!(!exceeds_structural_tokens(&escaped, 64));
+    }
+
+    #[test]
+    fn the_budget_is_inclusive() {
+        let line = format!("[{}]", "0,".repeat(63) + "0");
+        assert!(!exceeds_structural_tokens(&line, 64));
+        let line = format!("[{}]", "0,".repeat(64) + "0");
+        assert!(exceeds_structural_tokens(&line, 64));
+    }
+
+    async fn pair(limits: Sv1ReadLimits) -> (ConnectionSV1, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (
+            ConnectionSV1::new_with_limits(server, CancellationToken::new(), limits).await,
+            client,
+        )
+    }
+
+    // The connection must close before the line is decoded, and nothing reaches the receiver.
+    async fn assert_closed_without_decoding(line: String) {
+        let (connection, mut client) = pair(Sv1ReadLimits::untrusted_peer()).await;
+        client
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        // A legitimate line behind it is never delivered either.
+        let _ = client
+            .write_all(format!("{}\n", CLIENT_LINES[1]).as_bytes())
+            .await;
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(5), connection.receive())
+                .await
+                .expect("the connection is closed");
+        assert!(received.is_none(), "nothing is delivered");
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("the connection is closed");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dense_line_closes_the_connection() {
+        assert_closed_without_decoding(dense_line(4000)).await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_line_closes_the_connection() {
+        let line = format!(
+            r#"{{"id":1,"method":"mining.authorize","params":["{}","x"]}}"#,
+            "a".repeat(5000)
+        );
+        assert_closed_without_decoding(line).await;
+    }
+
+    #[tokio::test]
+    async fn client_lines_are_delivered_under_the_untrusted_peer_limits() {
+        let (connection, mut client) = pair(Sv1ReadLimits::untrusted_peer()).await;
+        for line in CLIENT_LINES {
+            client
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        for _ in CLIENT_LINES {
+            assert!(connection.receive().await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_limits_still_accept_a_dense_line() {
+        let (connection, mut client) = pair(Sv1ReadLimits::default()).await;
+        client
+            .write_all(format!("{}\n", dense_line(4000)).as_bytes())
+            .await
+            .unwrap();
+        assert!(connection.receive().await.is_some());
     }
 }
