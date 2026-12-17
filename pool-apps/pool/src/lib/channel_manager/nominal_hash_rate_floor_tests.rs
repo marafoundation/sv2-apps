@@ -192,8 +192,7 @@ impl Fixture {
         let channel_id_factory = AtomicU32::new(1);
         let group_channel_id = channel_id_factory.fetch_add(1, Ordering::SeqCst);
         let group_channel = channel_manager
-            .bootstrap_group_channel(group_channel_id)
-            .unwrap()
+            .bootstrap_group_channel(group_channel_id, 1)
             .expect("group channel");
         let (cm_sender, _cm_inbox) = unbounded();
         let (_cm_outbox, cm_receiver) = unbounded();

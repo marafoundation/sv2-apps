@@ -25,7 +25,10 @@ use stratum_apps::{
         channels_sv2::{
             Vardiff, VardiffState,
             extranonce_manager::{ExtranonceAllocator, bytes_needed},
-            server::{extended::ExtendedChannel, group::GroupChannel, standard::StandardChannel},
+            server::{
+                error::GroupChannelError, extended::ExtendedChannel, group::GroupChannel,
+                standard::StandardChannel,
+            },
             vardiff::error::VardiffError,
         },
         handlers_sv2::{
@@ -55,6 +58,8 @@ mod mining_message_handler;
 #[cfg(test)]
 mod nominal_hash_rate_floor_tests;
 mod template_distribution_message_handler;
+#[cfg(test)]
+mod template_not_ready_tests;
 
 // Size of the static identifier for this pool server, placed at the start of the pool's
 // extranonce allocation. One byte covers up to 256 distinct pool servers.
@@ -157,7 +162,7 @@ impl ChannelManager {
             Action::Disconnect(downstream_id) => {
                 warn!(
                     downstream_id,
-                    error_kind = ?e.kind,
+                    error_kind = %e.kind,
                     "{context} requested downstream disconnect"
                 );
                 self.remove_downstream(downstream_id);
@@ -237,6 +242,67 @@ impl ChannelManager {
         Ok(channel_manager)
     }
 
+    // A new channel is built from the cached future template and activated with the cached
+    // prev-hash, so it can only be set up once the prev-hash names that template. Between a
+    // future `NewTemplate` and its `SetNewPrevHash` the two disagree, and a channel opened then
+    // would fail to activate; the open is refused instead and the miner can retry.
+    #[allow(clippy::result_large_err)]
+    fn template_not_ready(&self) -> PoolResult<bool, error::ChannelManager> {
+        let future_template_id = self
+            .last_future_template
+            .with(|template| template.as_ref().map(|t| t.template_id))
+            .map_err(PoolError::shutdown)?;
+        let prev_hash_template_id = self
+            .last_new_prev_hash
+            .with(|prev_hash| prev_hash.as_ref().map(|p| p.template_id))
+            .map_err(PoolError::shutdown)?;
+        Ok(match (future_template_id, prev_hash_template_id) {
+            (Some(template), Some(prev_hash)) => template != prev_hash,
+            _ => false,
+        })
+    }
+
+    // Whether the template handler distributed a future template that `downstream` did not get,
+    // because the downstream was not registered yet. `bootstrapped_from` is the template its
+    // group channel was bootstrapped from. To be called once the downstream is registered: the
+    // template handler caches a template before distributing it, so a template cached later is
+    // distributed to the downstream as well.
+    fn missed_future_template(
+        &self,
+        downstream: &Downstream,
+        bootstrapped_from: Option<u64>,
+    ) -> bool {
+        let latest = match self
+            .last_future_template
+            .with(|template| template.as_ref().map(|t| t.template_id))
+        {
+            Ok(Some(latest)) => latest,
+            Ok(None) => return false,
+            Err(e) => {
+                error!(error = ?e, "Failed to read the cached future template");
+                return true;
+            }
+        };
+        if bootstrapped_from == Some(latest) {
+            return false;
+        }
+        // The template reached the group channel if it holds its future job, or already its
+        // active job when the template's prev-hash was handled too.
+        match downstream.group_channel.with(|group| {
+            group.get_future_job_id_from_template_id(latest).is_none()
+                && group
+                    .get_active_job()
+                    .and_then(|job| job.get_origin().template_id())
+                    != Some(latest)
+        }) {
+            Ok(missed) => missed,
+            Err(e) => {
+                error!(error = ?e, "Failed to read a downstream's group channel");
+                true
+            }
+        }
+    }
+
     // The nominal hashrate a channel is opened or updated with: the declared rate, raised to
     // the configured floor. Logs once per call when the floor applies.
     fn effective_nominal_hash_rate(
@@ -268,15 +334,19 @@ impl ChannelManager {
         }
     }
 
-    // Bootstraps a group channel with the given parameters.
-    // Returns a `GroupChannel` if successful, otherwise returns `None`.
+    // Bootstraps the group channel of a new downstream from the cached template and prev-hash.
+    //
+    // Returns a disconnect error if the two do not belong together yet (between a future
+    // `NewTemplate` and its `SetNewPrevHash`), which only concerns the connecting downstream, and
+    // a shutdown error for any other failure.
     //
     // To be called before calling Downstream::new.
     #[allow(clippy::result_large_err)]
     fn bootstrap_group_channel(
         &self,
         channel_id: ChannelId,
-    ) -> PoolResult<Option<GroupChannel>, error::ChannelManager> {
+        downstream_id: DownstreamId,
+    ) -> PoolResult<GroupChannel, error::ChannelManager> {
         let last_future_template = self
             .last_future_template
             .get()
@@ -289,36 +359,33 @@ impl ChannelManager {
             .map_err(PoolError::shutdown)?
             .expect("No new prevhash found after readiness check");
 
-        let mut group_channel = match GroupChannel::new_for_pool(
+        let mut group_channel = GroupChannel::new_for_pool(
             channel_id,
             FULL_EXTRANONCE_SIZE as usize,
             // the extended channels importing the group's jobs are opened with rolling allowed
             true,
             self.pool_tag_string.clone(),
-        ) {
-            Ok(channel) => channel,
-            Err(e) => {
-                error!(error = ?e, "Failed to bootstrap group channel");
-                return Ok(None);
-            }
-        };
+        )
+        .map_err(PoolError::shutdown)?;
 
         let coinbase_output = TxOut {
             value: Amount::from_sat(last_future_template.coinbase_tx_value_remaining),
             script_pubkey: self.coinbase_reward_script.script_pubkey(),
         };
 
-        if let Err(e) = group_channel.on_new_template(last_future_template, vec![coinbase_output]) {
-            error!(error = ?e, "Failed to add template to group channel");
-            return Ok(None);
-        }
+        group_channel
+            .on_new_template(last_future_template, vec![coinbase_output])
+            .map_err(PoolError::shutdown)?;
 
-        if let Err(e) = group_channel.on_set_new_prev_hash(last_set_new_prev_hash) {
-            error!(error = ?e, "Failed to set new prevhash for group channel");
-            return Ok(None);
-        }
+        group_channel
+            .on_set_new_prev_hash(last_set_new_prev_hash)
+            .map_err(|e| match e {
+                // the cached prev-hash does not belong to the cached template yet
+                GroupChannelError::TemplateIdNotFound => PoolError::disconnect(e, downstream_id),
+                _ => PoolError::shutdown(e),
+            })?;
 
-        Ok(Some(group_channel))
+        Ok(group_channel)
     }
 
     /// Starts the downstream server, and accepts new connection request.
@@ -429,20 +496,29 @@ impl ChannelManager {
                                     let channel_id_factory = AtomicU32::new(1);
                                     let group_channel_id = channel_id_factory.fetch_add(1, Ordering::SeqCst);
 
-                                    let Ok(group_channel) = this.bootstrap_group_channel(group_channel_id) else {
-                                        error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                        cancellation_token_clone.cancel();
-                                        return;
-                                    };
-
-                                    let group_channel = match group_channel {
-                                        Some(group_channel) => group_channel,
-                                        None => {
-                                            error!("Failed to bootstrap group channel - disconnecting downstream {downstream_id}");
-                                            cancellation_token_clone.cancel();
+                                    let group_channel = match this
+                                        .bootstrap_group_channel(group_channel_id, downstream_id)
+                                    {
+                                        Ok(group_channel) => group_channel,
+                                        Err(e) => {
+                                            if matches!(e.action, Action::Shutdown) {
+                                                error!(downstream_id, error = ?e, "Failed to bootstrap group channel");
+                                            }
+                                            // Returning drops the connection, which is not
+                                            // registered yet.
+                                            _ = this.handle_error_action(
+                                                "ChannelManager::bootstrap_group_channel",
+                                                &e,
+                                                &cancellation_token_clone,
+                                            );
                                             return;
                                         }
                                     };
+
+                                    // Read before the downstream is registered, while only this task sees it.
+                                    let bootstrapped_from = group_channel
+                                        .get_active_job()
+                                        .and_then(|job| job.get_origin().template_id());
 
                                     let (channel_manager_sender, channel_manager_receiver) = unbounded();
 
@@ -464,6 +540,17 @@ impl ChannelManager {
                                         .insert(downstream_id, channel_manager_sender);
 
                                     this.downstreams.insert(downstream_id, downstream.clone());
+
+                                    // Template distribution only reaches registered downstreams.
+                                    if this.missed_future_template(&downstream, bootstrapped_from) {
+                                        warn!(
+                                            downstream_id,
+                                            "Disconnecting downstream: a future template arrived while it was being set up"
+                                        );
+                                        this.remove_downstream(downstream_id);
+                                        downstream.close();
+                                        return;
+                                    }
 
                                     downstream
                                         .start(

@@ -310,7 +310,8 @@ pub async fn recv_from_down_send_to_up(
         });
         if let Some(action) = action {
             match action {
-                InterceptAction::IgnoreMessage(_) => {
+                InterceptAction::IgnoreMessage(ignore) => {
+                    ignore.consume();
                     tracing::info!(
                         "🔍 Sv2 Sniffer {} | Ignored: {} | Direction: ⬆",
                         identifier,
@@ -392,7 +393,8 @@ pub async fn recv_from_up_send_to_down(
 
         if let Some(action) = action {
             match action {
-                InterceptAction::IgnoreMessage(_) => {
+                InterceptAction::IgnoreMessage(ignore) => {
+                    ignore.consume();
                     tracing::info!(
                         "🔍 Sv2 Sniffer {} | Ignored: {} | Direction: ⬇",
                         identifier,

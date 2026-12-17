@@ -34,15 +34,34 @@ use stratum_apps::stratum_core::{
 use tracing::{error, info, warn};
 
 use jd_server_sv2::job_declarator::SetCustomMiningJobResponse;
+use stratum_apps::utils::types::DownstreamId;
 
 use crate::{
     channel_manager::{CLIENT_SEARCH_SPACE_BYTES, ChannelManager, RouteMessageTo},
     error::{self, PoolError, PoolErrorKind},
     utils::{
-        ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE, PayoutMode, PayoutModeError,
+        ERROR_CODE_OPEN_MINING_CHANNEL_INCOMPATIBLE_PAYOUT_MODE,
+        ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY, PayoutMode, PayoutModeError,
         create_close_channel_msg,
     },
 };
+
+// Refuses one channel open with `template-not-ready`, leaving the connection and its other
+// channels as they are.
+fn template_not_ready_refusal(downstream_id: DownstreamId, request_id: u32) -> RouteMessageTo {
+    let open_mining_channel_error = OpenMiningChannelErrorOwned {
+        request_id,
+        error_code: ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY
+            .to_string()
+            .try_into()
+            .expect("error code must be valid string"),
+    };
+    (
+        downstream_id,
+        MiningOwned::OpenMiningChannelError(open_mining_channel_error),
+    )
+        .into()
+}
 
 fn extranonce_allocation_error_code(
     error: ExtranonceAllocatorError,
@@ -173,6 +192,15 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         downstream_id,
                     ));
                 };
+
+                if last_future_template.template_id != last_set_new_prev_hash_tdp.template_id {
+                    warn!(
+                        downstream_id,
+                        request_id,
+                        "Rejecting standard channel: no prev-hash for the latest template yet"
+                    );
+                    return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
+                }
 
                 let payout_mode = match PayoutMode::try_from(user_identity.as_str())
                     .and_then(|mode| self.payout_modes.check(mode))
@@ -361,9 +389,19 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     nbits: n_bits,
                 };
 
-                standard_channel
-                    .on_set_new_prev_hash(last_set_new_prev_hash_tdp.clone())
-                    .map_err(PoolError::shutdown)?;
+                match standard_channel.on_set_new_prev_hash(last_set_new_prev_hash_tdp.clone()) {
+                    Ok(()) => {}
+                    // the cached prev-hash does not belong to the cached template yet
+                    Err(StandardChannelError::TemplateIdNotFound) => {
+                        warn!(
+                            downstream_id,
+                            request_id,
+                            "Rejecting standard channel: no prev-hash for the latest template yet"
+                        );
+                        return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
+                    }
+                    Err(e) => return Err(PoolError::shutdown(e)),
+                }
 
                 messages.push(
                     (
@@ -438,6 +476,19 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         MiningOwned::OpenMiningChannelError(open_extended_mining_channel_error),
                     )
                         .into()]);
+                }
+
+                // A channel for custom work holds no future job, so its activation does not
+                // depend on the cached template.
+                if !downstream.requires_custom_work.load(Ordering::SeqCst)
+                    && self.template_not_ready()?
+                {
+                    warn!(
+                        downstream_id,
+                        request_id,
+                        "Rejecting extended channel: no prev-hash for the latest template yet"
+                    );
+                    return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
                 }
 
                 let payout_mode = match PayoutMode::try_from(user_identity.as_str())
@@ -679,9 +730,19 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         nbits: n_bits,
                     };
 
-                    extended_channel
-                        .on_set_new_prev_hash(last_set_new_prev_hash_tdp)
-                        .map_err(PoolError::shutdown)?;
+                    match extended_channel.on_set_new_prev_hash(last_set_new_prev_hash_tdp) {
+                        Ok(()) => {}
+                        // the cached prev-hash does not belong to the cached template yet
+                        Err(ExtendedChannelError::TemplateIdNotFound) => {
+                            warn!(
+                                downstream_id,
+                                request_id,
+                                "Rejecting extended channel: no prev-hash for the latest template yet"
+                            );
+                            return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
+                        }
+                        Err(e) => return Err(PoolError::shutdown(e)),
+                    }
 
                     messages.push(
                         (
