@@ -51,6 +51,11 @@ aggregate_channels = true  # true: shared channel, false: individual channels
 monitoring_address = "0.0.0.0:9092"
 monitoring_cache_refresh_secs = 15
 
+# Limits on lines read from SV1 miners (optional, defaults shown; minimums 512 and 32,
+# maximums 65536 and 4096)
+# sv1_max_line_length = 4096
+# sv1_max_structural_tokens = 64
+
 # LAN subnet containing ASIC miner web/API addresses (for example, 192.168.1.0/24).
 [miner_telemetry]
 cidrs = ["192.168.1.0/24"]
@@ -129,6 +134,17 @@ intentionally encodes an on-chain payout address:
 - `sri/donate/<worker>`: full donation mode; keep `verify_payout = false` because no miner payout address is present
 
 If verification fails, tProxy triggers upstream fallback instead of forwarding the job to SV1 miners.
+
+#### **SV1 Line Limits**
+An SV1 miner is not trusted, so each line it sends is bounded before it is decoded:
+- `sv1_max_line_length`: Longest line accepted, in bytes (default `4096`, from `512` to `65536`)
+- `sv1_max_structural_tokens`: Most JSON structural characters (`[`, `{`, `,`, `:` outside
+  strings) accepted in one line (default `64`, from `32` to `4096`)
+
+A miner that exceeds either is disconnected, and the warning in the log names the limit and shows
+the start of the line. A miner whose lines repeatedly fail to decode (16 in a row) is
+disconnected too; blank lines are ignored. The minimums keep a typo from cutting off every miner:
+a `mining.configure` carrying every extension is about 400 bytes and 26 structural characters.
 
 #### **Difficulty Configuration**
 - `min_individual_miner_hashrate`: Expected hashrate of weakest miner (in H/s)
@@ -410,6 +426,11 @@ non-aggregated mode the channel belongs to a single miner, yet every miner is di
 the next upstream may accept the same request. When the miner or the configuration causes the
 failure instead, the miner fails again after reconnecting and causes another fallback, as tProxy
 trusts the miners connected to it (see [Trust Model](#trust-model)).
+
+The exception is an open refused with `template-not-ready`: the upstream holds a new template but
+not yet the prev-hash that activates it, which arrives within milliseconds. tProxy sends the same
+open to the same upstream again after 50, 100, 200 and 400 ms, and falls back only if it is still
+refused after that.
 
 An upstream can also ask tProxy to move with `Reconnect`, for example before maintenance. tProxy
 disconnects its miners as for a fallback, then connects to the requested host and port with the

@@ -575,3 +575,33 @@ fn coinbase_outputs() -> Vec<TxOut> {
         script_pubkey: ScriptBuf::new(),
     }]
 }
+
+// Inside the window a request is still refused for its own error first: the template check comes
+// after the user identity and payout checks.
+#[tokio::test]
+async fn an_invalid_user_identity_is_refused_for_itself_between_template_and_prev_hash() {
+    let (mut manager, sent_to_downstream) = channel_manager_with_cached(2, 1).await;
+    let invalid = "sri/solo/tb1qbalieiro/worker.1";
+
+    let mut standard = open_standard_channel();
+    standard.user_identity = invalid.to_string().try_into().unwrap();
+    manager
+        .handle_open_standard_mining_channel(Some(DOWNSTREAM_ID), standard, None)
+        .await
+        .unwrap();
+    let mut extended = open_extended_channel();
+    extended.user_identity = invalid.to_string().try_into().unwrap();
+    manager
+        .handle_open_extended_mining_channel(Some(DOWNSTREAM_ID), extended, None)
+        .await
+        .unwrap();
+
+    let messages = sent(&sent_to_downstream);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for message in messages {
+        let MiningOwned::OpenMiningChannelError(refusal) = message else {
+            panic!("expected OpenMiningChannel.Error, got {message:?}");
+        };
+        assert_eq!(refusal.error_code.as_utf8_or_hex(), "invalid-user-identity");
+    }
+}
