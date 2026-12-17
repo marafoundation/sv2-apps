@@ -108,6 +108,27 @@ impl Sv1ReadLimits {
             max_decode_failures: Some(16),
         }
     }
+
+    /// Sets [`Sv1ReadLimits::max_line_length`].
+    pub const fn with_max_line_length(mut self, max_line_length: usize) -> Self {
+        self.max_line_length = max_line_length;
+        self
+    }
+
+    /// Sets [`Sv1ReadLimits::max_structural_tokens`].
+    pub const fn with_max_structural_tokens(
+        mut self,
+        max_structural_tokens: Option<usize>,
+    ) -> Self {
+        self.max_structural_tokens = max_structural_tokens;
+        self
+    }
+
+    /// Sets [`Sv1ReadLimits::max_decode_failures`].
+    pub const fn with_max_decode_failures(mut self, max_decode_failures: Option<usize>) -> Self {
+        self.max_decode_failures = max_decode_failures;
+        self
+    }
 }
 
 // The longest prefix of `line` of at most `max_chars` characters.
@@ -653,6 +674,73 @@ mod limits_tests {
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
+    }
+
+    #[test]
+    fn the_builder_overrides_one_limit_at_a_time() {
+        let base = Sv1ReadLimits::untrusted_peer();
+        assert_eq!(
+            base.with_max_line_length(8192),
+            Sv1ReadLimits {
+                max_line_length: 8192,
+                ..base
+            }
+        );
+        assert_eq!(
+            base.with_max_structural_tokens(None).max_structural_tokens,
+            None
+        );
+        assert_eq!(
+            base.with_max_structural_tokens(Some(128)),
+            Sv1ReadLimits {
+                max_structural_tokens: Some(128),
+                ..base
+            }
+        );
+        assert_eq!(
+            base.with_max_decode_failures(None).max_decode_failures,
+            None
+        );
+        assert_eq!(
+            Sv1ReadLimits::default()
+                .with_max_line_length(100)
+                .with_max_structural_tokens(Some(5))
+                .with_max_decode_failures(Some(2)),
+            Sv1ReadLimits::default()
+                .with_max_decode_failures(Some(2))
+                .with_max_structural_tokens(Some(5))
+                .with_max_line_length(100)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_builder_limits_are_enforced() {
+        let limits = Sv1ReadLimits::default()
+            .with_max_line_length(600)
+            .with_max_structural_tokens(Some(32))
+            .with_max_decode_failures(Some(2));
+        let (connection, mut client) = pair(limits).await;
+        client
+            .write_all(format!("not json\n{}\n", CLIENT_LINES[1]).as_bytes())
+            .await
+            .unwrap();
+        assert!(receive_within_timeout(&connection).await.is_some());
+        client.write_all(b"not json\nnot json\n").await.unwrap();
+        assert!(receive_within_timeout(&connection).await.is_none());
+
+        let (connection, mut client) = pair(limits).await;
+        client
+            .write_all(format!("{}\n", "a".repeat(601)).as_bytes())
+            .await
+            .unwrap();
+        assert!(receive_within_timeout(&connection).await.is_none());
+
+        let (connection, mut client) = pair(limits).await;
+        client
+            .write_all(format!("{}\n", dense_line(500)).as_bytes())
+            .await
+            .unwrap();
+        assert!(receive_within_timeout(&connection).await.is_none());
     }
 
     #[test]
