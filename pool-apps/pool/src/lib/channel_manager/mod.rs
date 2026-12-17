@@ -266,7 +266,12 @@ impl ChannelManager {
     // because the downstream was not registered yet. `bootstrapped_from` is the template its
     // group channel was bootstrapped from. To be called once the downstream is registered: the
     // template handler caches a template before distributing it, so a template cached later is
-    // distributed to the downstream as well.
+    // distributed to the downstream as well, and a missed one is always reported.
+    //
+    // It can also report a downstream that would still have got the template: the handler
+    // distributes shard by shard, so it may not have reached the downstream's shard yet, and a
+    // future template followed by its prev-hash and a non-future template can all be handled in
+    // between. The window is microseconds and the cost one reconnect.
     fn missed_future_template(
         &self,
         downstream: &Downstream,
