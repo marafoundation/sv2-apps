@@ -6,7 +6,7 @@ use tokio::{
     net::TcpStream,
 };
 use tokio_util::{
-    codec::{FramedRead, LinesCodec},
+    codec::{FramedRead, LinesCodec, LinesCodecError},
     sync::CancellationToken,
 };
 use tracing::{error, trace, warn};
@@ -59,6 +59,9 @@ impl ConnectionState {
 
 const MAX_LINE_LENGTH: usize = 1 << 16;
 
+// Characters of a rejected line that are logged, enough to tell which kind of message it was.
+const LOGGED_LINE_PREFIX_CHARS: usize = 64;
+
 /// Limits applied to the lines read from the other side of a [`ConnectionSV1`].
 ///
 /// Blank lines are skipped without being decoded or counted, whatever the limits.
@@ -105,6 +108,13 @@ impl Sv1ReadLimits {
             max_decode_failures: Some(16),
         }
     }
+}
+
+// The longest prefix of `line` of at most `max_chars` characters.
+fn prefix(line: &str, max_chars: usize) -> &str {
+    line.char_indices()
+        .nth(max_chars)
+        .map_or(line, |(end, _)| &line[..end])
 }
 
 // Whether `line` holds more than `budget` JSON structural characters outside of strings.
@@ -210,6 +220,8 @@ impl ConnectionSV1 {
                     warn!(
                         ?peer,
                         line_length = line.len(),
+                        max_structural_tokens = limits.max_structural_tokens,
+                        line_start = ?prefix(&line, LOGGED_LINE_PREFIX_CHARS),
                         "Closing SV1 connection: line has too many JSON structural characters"
                     );
                     break;
@@ -247,6 +259,13 @@ impl ConnectionSV1 {
                         }
                     },
                 },
+                Err(LinesCodecError::MaxLineLengthExceeded) => {
+                    warn!(
+                        ?peer,
+                        "Closing SV1 connection: line longer than {} bytes", limits.max_line_length
+                    );
+                    break;
+                }
                 Err(e) => {
                     error!(?peer, "Error reading from stream: {e:?}");
                     break;
@@ -595,5 +614,107 @@ mod limits_tests {
             .await
             .unwrap();
         assert!(receive_within_timeout(&connection).await.is_some());
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        // Logs written on the current thread until the returned guard is dropped. The reader
+        // task runs on it too, since `#[tokio::test]` uses a single-threaded runtime.
+        fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+            let capture = Self::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(capture.clone())
+                .with_ansi(false)
+                .finish();
+            (capture, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_logged_prefix_ends_on_a_character_boundary() {
+        assert_eq!(prefix("abc", 64), "abc");
+        assert_eq!(prefix("abcdef", 3), "abc");
+        assert_eq!(prefix("", 3), "");
+        // Each character is more than one byte.
+        assert_eq!(prefix("ééééé", 3), "ééé");
+    }
+
+    #[tokio::test]
+    async fn only_the_first_decode_failure_of_a_connection_is_logged() {
+        let (logs, _guard) = LogCapture::install();
+        let (connection, mut client) = pair(Sv1ReadLimits::untrusted_peer()).await;
+        for _ in 0..5 {
+            client
+                .write_all(format!("not json\n{}\n", CLIENT_LINES[4]).as_bytes())
+                .await
+                .unwrap();
+            assert!(receive_within_timeout(&connection).await.is_some());
+        }
+        assert_eq!(
+            logs.text().matches("Failed to deserialize message").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_on_a_dense_line_logs_the_budget_and_the_start_of_the_line() {
+        let (logs, _guard) = LogCapture::install();
+        let (connection, mut client) = pair(Sv1ReadLimits::untrusted_peer()).await;
+        client
+            .write_all(format!("{}\n", dense_line(4000)).as_bytes())
+            .await
+            .unwrap();
+        assert!(receive_within_timeout(&connection).await.is_none());
+        let logs = logs.text();
+        assert!(
+            logs.contains("too many JSON structural characters"),
+            "{logs}"
+        );
+        assert!(logs.contains("max_structural_tokens=64"), "{logs}");
+        // The first 64 characters, quoted and escaped.
+        let start = &dense_line(4000)[..64];
+        assert!(logs.contains(&format!("line_start={start:?}")), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn closing_on_an_over_long_line_is_a_warning_naming_the_limit() {
+        let (logs, _guard) = LogCapture::install();
+        let (connection, mut client) = pair(Sv1ReadLimits::untrusted_peer()).await;
+        client
+            .write_all(format!("{}\n", "a".repeat(5000)).as_bytes())
+            .await
+            .unwrap();
+        assert!(receive_within_timeout(&connection).await.is_none());
+        let logs = logs.text();
+        assert!(
+            logs.contains("WARN") && logs.contains("line longer than 4096 bytes"),
+            "{logs}"
+        );
+        assert!(!logs.contains("Error reading from stream"), "{logs}");
     }
 }
