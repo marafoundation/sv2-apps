@@ -21,15 +21,34 @@ use std::net::SocketAddr;
 use stratum_apps::{
     config_helpers::opt_path_from_toml,
     key_utils::Secp256k1PublicKey,
+    network_helpers::sv1_connection::Sv1ReadLimits,
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
     utils::types::{Hashrate, SharesPerMinute},
 };
 use tracing::warn;
 
+use crate::error::TproxyErrorKind;
+
 /// How long to wait for an upstream to answer `SetupConnection` when
 /// [`TranslatorConfig::setup_connection_timeout_secs`] is unset. It matches the Noise handshake
 /// timeout, so an upstream gets the same patience at both steps of connecting.
 pub const DEFAULT_SETUP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Smallest [`TranslatorConfig::sv1_max_line_length`] accepted. A `mining.configure` that
+/// carries every extension is about 400 bytes, so anything below this would cut off miners.
+pub const MIN_SV1_MAX_LINE_LENGTH: usize = 512;
+
+/// Smallest [`TranslatorConfig::sv1_max_structural_tokens`] accepted. A `mining.configure` that
+/// carries every extension has 26 structural characters, so anything below this would cut off
+/// miners.
+pub const MIN_SV1_MAX_STRUCTURAL_TOKENS: usize = 32;
+
+/// Largest [`TranslatorConfig::sv1_max_line_length`] accepted: a connection buffers up to a line,
+/// and a line decodes to many times its size.
+pub const MAX_SV1_MAX_LINE_LENGTH: usize = 64 * 1024;
+
+/// Largest [`TranslatorConfig::sv1_max_structural_tokens`] accepted, for the same reason.
+pub const MAX_SV1_MAX_STRUCTURAL_TOKENS: usize = 4096;
 
 /// TCP keepalive parameters for the upstream socket, see
 /// [`TranslatorConfig::upstream_tcp_keepalive`].
@@ -98,6 +117,19 @@ pub struct TranslatorConfig {
     /// operating system default.
     #[serde(default)]
     pub upstream_tcp_keepalive_probes: Option<u32>,
+    /// Longest line, in bytes, accepted from an SV1 miner before its connection is closed.
+    ///
+    /// `None` selects the [`Sv1ReadLimits::untrusted_peer`] value. From
+    /// [`MIN_SV1_MAX_LINE_LENGTH`] to [`MAX_SV1_MAX_LINE_LENGTH`].
+    #[serde(default)]
+    pub sv1_max_line_length: Option<usize>,
+    /// Most JSON structural characters (`[`, `{`, `,`, `:` outside strings) accepted in one line
+    /// from an SV1 miner before its connection is closed.
+    ///
+    /// `None` selects the [`Sv1ReadLimits::untrusted_peer`] value. From
+    /// [`MIN_SV1_MAX_STRUCTURAL_TOKENS`] to [`MAX_SV1_MAX_STRUCTURAL_TOKENS`].
+    #[serde(default)]
+    pub sv1_max_structural_tokens: Option<usize>,
     /// Protocol extensions that the translator requires (server must support these).
     /// If the upstream server doesn't support these, the translator will fail over to another
     /// upstream.
@@ -263,6 +295,43 @@ impl TranslatorConfig {
         })
     }
 
+    /// The limits applied to lines read from SV1 miners.
+    pub fn sv1_read_limits(&self) -> Sv1ReadLimits {
+        let mut limits = Sv1ReadLimits::untrusted_peer();
+        if let Some(max_line_length) = self.sv1_max_line_length {
+            limits = limits.with_max_line_length(max_line_length);
+        }
+        if let Some(max_structural_tokens) = self.sv1_max_structural_tokens {
+            limits = limits.with_max_structural_tokens(Some(max_structural_tokens));
+        }
+        limits
+    }
+
+    /// Rejects settings that would make the translator unusable, such as SV1 line limits below
+    /// what miners send.
+    pub fn validate(&self) -> Result<(), TproxyErrorKind> {
+        if let Some(len) = self.sv1_max_line_length {
+            if !(MIN_SV1_MAX_LINE_LENGTH..=MAX_SV1_MAX_LINE_LENGTH).contains(&len) {
+                return Err(TproxyErrorKind::InvalidConfig(format!(
+                    "sv1_max_line_length is {len}, outside {MIN_SV1_MAX_LINE_LENGTH}..={MAX_SV1_MAX_LINE_LENGTH}: \
+                     too low disconnects miners for ordinary requests, too high lets one line cost \
+                     too much memory"
+                )));
+            }
+        }
+        if let Some(tokens) = self.sv1_max_structural_tokens {
+            if !(MIN_SV1_MAX_STRUCTURAL_TOKENS..=MAX_SV1_MAX_STRUCTURAL_TOKENS).contains(&tokens) {
+                return Err(TproxyErrorKind::InvalidConfig(format!(
+                    "sv1_max_structural_tokens is {tokens}, outside \
+                     {MIN_SV1_MAX_STRUCTURAL_TOKENS}..={MAX_SV1_MAX_STRUCTURAL_TOKENS}: too low \
+                     disconnects miners for ordinary requests, too high lets one line cost too \
+                     much memory"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Warns about settings that are present but have no effect.
     pub(crate) fn warn_about_ignored_settings(&self) {
         if self.upstream_loss_hold().is_some()
@@ -313,6 +382,8 @@ impl TranslatorConfig {
             upstream_tcp_keepalive_idle_secs: None,
             upstream_tcp_keepalive_interval_secs: None,
             upstream_tcp_keepalive_probes: None,
+            sv1_max_line_length: None,
+            sv1_max_structural_tokens: None,
             downstream_address,
             downstream_port,
             max_supported_version,
@@ -926,6 +997,95 @@ mod tests {
             "#
         );
         toml::from_str(&toml).unwrap()
+    }
+
+    #[test]
+    fn sv1_limits_default_to_the_untrusted_peer_limits_when_absent() {
+        let config = parse_config("");
+        assert_eq!(config.sv1_max_line_length, None);
+        assert_eq!(config.sv1_max_structural_tokens, None);
+        assert!(config.validate().is_ok());
+        assert_eq!(config.sv1_read_limits(), Sv1ReadLimits::untrusted_peer());
+    }
+
+    #[test]
+    fn sv1_limits_use_configured_values() {
+        let config = parse_config(
+            "sv1_max_line_length = 8192
+             sv1_max_structural_tokens = 128",
+        );
+        assert!(config.validate().is_ok());
+        let limits = config.sv1_read_limits();
+        assert_eq!(limits.max_line_length, 8192);
+        assert_eq!(limits.max_structural_tokens, Some(128));
+        assert_eq!(
+            limits.max_decode_failures,
+            Sv1ReadLimits::untrusted_peer().max_decode_failures
+        );
+    }
+
+    #[test]
+    fn sv1_limits_can_be_set_one_at_a_time() {
+        let untrusted = Sv1ReadLimits::untrusted_peer();
+        let line_only = parse_config("sv1_max_line_length = 2048").sv1_read_limits();
+        assert_eq!(line_only.max_line_length, 2048);
+        assert_eq!(
+            line_only.max_structural_tokens,
+            untrusted.max_structural_tokens
+        );
+        let tokens_only = parse_config("sv1_max_structural_tokens = 40").sv1_read_limits();
+        assert_eq!(tokens_only.max_line_length, untrusted.max_line_length);
+        assert_eq!(tokens_only.max_structural_tokens, Some(40));
+    }
+
+    #[test]
+    fn sv1_limits_at_the_minimum_and_maximum_are_accepted() {
+        let config = parse_config(&format!(
+            "sv1_max_line_length = {MIN_SV1_MAX_LINE_LENGTH}
+             sv1_max_structural_tokens = {MIN_SV1_MAX_STRUCTURAL_TOKENS}"
+        ));
+        assert!(config.validate().is_ok());
+        let config = parse_config(&format!(
+            "sv1_max_line_length = {MAX_SV1_MAX_LINE_LENGTH}
+             sv1_max_structural_tokens = {MAX_SV1_MAX_STRUCTURAL_TOKENS}"
+        ));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_line_length_out_of_range_is_rejected() {
+        for value in [
+            0,
+            1,
+            MIN_SV1_MAX_LINE_LENGTH - 1,
+            MAX_SV1_MAX_LINE_LENGTH + 1,
+        ] {
+            let config = parse_config(&format!("sv1_max_line_length = {value}"));
+            match config.validate() {
+                Err(TproxyErrorKind::InvalidConfig(reason)) => {
+                    assert!(reason.contains("sv1_max_line_length"), "{reason}")
+                }
+                other => panic!("{value}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_budget_out_of_range_is_rejected() {
+        for value in [
+            0,
+            1,
+            MIN_SV1_MAX_STRUCTURAL_TOKENS - 1,
+            MAX_SV1_MAX_STRUCTURAL_TOKENS + 1,
+        ] {
+            let config = parse_config(&format!("sv1_max_structural_tokens = {value}"));
+            match config.validate() {
+                Err(TproxyErrorKind::InvalidConfig(reason)) => {
+                    assert!(reason.contains("sv1_max_structural_tokens"), "{reason}")
+                }
+                other => panic!("{value}: {other:?}"),
+            }
+        }
     }
 
     #[test]

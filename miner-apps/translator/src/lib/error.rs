@@ -194,6 +194,8 @@ pub enum TproxyErrorKind {
     BadSerdeJson(serde_json::Error),
     /// Errors on bad `config` TOML deserialize.
     BadConfigDeserialize(ConfigError),
+    /// A configuration value that deserializes but is not acceptable.
+    InvalidConfig(String),
     /// Errors from `binary_sv2` crate.
     BinarySv2(binary_sv2::Error),
     /// Errors on bad noise handshake.
@@ -310,6 +312,7 @@ impl fmt::Display for TproxyErrorKind {
             BadCliArgs => write!(f, "Bad CLI arg input"),
             BadSerdeJson(e) => write!(f, "Bad serde json: `{e:?}`"),
             BadConfigDeserialize(e) => write!(f, "Bad `config` TOML deserialize: `{e:?}`"),
+            InvalidConfig(reason) => write!(f, "Invalid config: {reason}"),
             BinarySv2(e) => write!(f, "Binary SV2 error: `{e:?}`"),
             CodecNoise(e) => write!(f, "Noise error: `{e:?}"),
             FramingSv2(e) => write!(f, "Framing SV2 error: `{e:?}`"),

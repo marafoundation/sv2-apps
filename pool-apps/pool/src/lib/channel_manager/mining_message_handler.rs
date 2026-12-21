@@ -193,15 +193,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                     ));
                 };
 
-                if last_future_template.template_id != last_set_new_prev_hash_tdp.template_id {
-                    warn!(
-                        downstream_id,
-                        request_id,
-                        "Rejecting standard channel: no prev-hash for the latest template yet"
-                    );
-                    return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
-                }
-
                 let payout_mode = match PayoutMode::try_from(user_identity.as_str())
                     .and_then(|mode| self.payout_modes.check(mode))
                 {
@@ -245,6 +236,18 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         MiningOwned::OpenMiningChannelError(open_standard_mining_channel_error),
                     )
                         .into()]);
+                }
+
+                // Checked after the identity and payout errors, as when activation refuses it, but
+                // before anything is allocated, so errors found while allocating or building the
+                // channel (extranonce capacity or size, nominal hashrate, max target) come after it.
+                if last_future_template.template_id != last_set_new_prev_hash_tdp.template_id {
+                    warn!(
+                        downstream_id,
+                        request_id,
+                        "Rejecting standard channel: no prev-hash for the latest template yet"
+                    );
+                    return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
                 }
 
                 let coinbase_outputs = payout_mode.coinbase_outputs(
@@ -478,19 +481,6 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         .into()]);
                 }
 
-                // A channel for custom work holds no future job, so its activation does not
-                // depend on the cached template.
-                if !downstream.requires_custom_work.load(Ordering::SeqCst)
-                    && self.template_not_ready()?
-                {
-                    warn!(
-                        downstream_id,
-                        request_id,
-                        "Rejecting extended channel: no prev-hash for the latest template yet"
-                    );
-                    return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
-                }
-
                 let payout_mode = match PayoutMode::try_from(user_identity.as_str())
                     .and_then(|mode| self.payout_modes.check(mode))
                 {
@@ -534,6 +524,22 @@ impl HandleMiningMessagesFromClientOwnedAsync for ChannelManager {
                         MiningOwned::OpenMiningChannelError(open_extended_mining_channel_error),
                     )
                         .into()]);
+                }
+
+                // Checked after the identity and payout errors, as when activation refuses it, but
+                // before anything is allocated, so errors found while allocating or building the
+                // channel (extranonce capacity or size, nominal hashrate, max target) come after it.
+                // A channel for custom work holds no future job, so its activation does not depend
+                // on the cached template.
+                if !downstream.requires_custom_work.load(Ordering::SeqCst)
+                    && self.template_not_ready()?
+                {
+                    warn!(
+                        downstream_id,
+                        request_id,
+                        "Rejecting extended channel: no prev-hash for the latest template yet"
+                    );
+                    return Ok(vec![template_not_ready_refusal(downstream_id, request_id)]);
                 }
 
                 let mut messages: Vec<RouteMessageTo> = Vec::new();

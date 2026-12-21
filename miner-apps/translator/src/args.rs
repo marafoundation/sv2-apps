@@ -46,6 +46,7 @@ pub fn process_cli_args() -> Result<TranslatorConfig, TproxyErrorKind> {
     let mut config: TranslatorConfig =
         load_config(&args.config_path, "TPROXY", LIST_KEYS, ENUM_KEYS)?;
 
+    config.validate()?;
     config.set_log_dir(args.log_file);
 
     Ok(config)

@@ -396,11 +396,13 @@ async fn channels_open_once_the_window_has_closed() {
     scenario.pool.shutdown().await;
 }
 
-// An aggregated translator whose extended channel is refused falls back to its next upstream.
-// That upstream is a second route to the same Pool, which only comes up after the window has
-// closed, so the translator gets its channel.
+// An aggregated translator whose extended channel is refused with template-not-ready sends it
+// again to the same upstream after each retry delay. While the window stays open every attempt is
+// refused, and the translator then falls back to its next upstream. That upstream is a second
+// route to the same Pool, which only comes up after the window has closed, so the translator gets
+// its channel.
 #[tokio::test]
-async fn aggregated_translator_falls_back_after_a_refused_open() {
+async fn aggregated_translator_retries_a_refused_open_then_falls_back() {
     let scenario = Scenario::start().await;
     let (refused_sniffer, refused_sniffer_addr) = start_sniffer(
         "translator-pool-refused",
@@ -430,20 +432,24 @@ async fn aggregated_translator_falls_back_after_a_refused_open() {
 
     // The translator opens its upstream channel when the first miner connects.
     let (_minerd_process, _minerd_addr) = start_minerd(tproxy_addr, None, None, false).await;
-    refused_sniffer
-        .wait_for_message_type(
-            MessageDirection::ToDownstream,
-            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR,
-        )
-        .await;
-    match refused_sniffer.next_message_from_upstream() {
-        Some((_, AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(error)))) => {
-            assert_eq!(
-                error.error_code.as_utf8_or_hex(),
-                ERROR_CODE_TEMPLATE_NOT_READY
-            );
+    // The first open and its 4 retries, all on this upstream.
+    let mut refusals = 0;
+    while refusals < 5 {
+        refused_sniffer
+            .wait_for_message_type(
+                MessageDirection::ToDownstream,
+                MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR,
+            )
+            .await;
+        while let Some((_, message)) = refused_sniffer.next_message_from_upstream() {
+            if let AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(error)) = message {
+                assert_eq!(
+                    error.error_code.as_utf8_or_hex(),
+                    ERROR_CODE_TEMPLATE_NOT_READY
+                );
+                refusals += 1;
+            }
         }
-        other => panic!("expected OpenMiningChannel.Error, got {other:?}"),
     }
 
     scenario.close_window().await;

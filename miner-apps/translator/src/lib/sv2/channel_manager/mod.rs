@@ -37,8 +37,9 @@ use stratum_apps::{
         mining_sv2::{
             ERROR_CODE_OPEN_MINING_CHANNEL_CHANNEL_CAPACITY_EXHAUSTED,
             ERROR_CODE_OPEN_MINING_CHANNEL_UNSUPPORTED_MIN_EXTRANONCE_SIZE,
-            NewExtendedMiningJobOwned, OpenExtendedMiningChannelSuccessOwned,
-            OpenMiningChannelErrorOwned, SetExtranoncePrefixOwned,
+            NewExtendedMiningJobOwned, OpenExtendedMiningChannelOwned,
+            OpenExtendedMiningChannelSuccessOwned, OpenMiningChannelErrorOwned,
+            SetExtranoncePrefixOwned,
         },
         parsers_sv2::{AnyMessageOwned, MiningOwned, TlvField, TlvList},
     },
@@ -69,6 +70,21 @@ pub(crate) const AGGREGATED_TPROXY_MAX_CHANNELS: u32 = 65_536;
 /// forwarded upstream.
 pub(crate) const AGGREGATED_TPROXY_LOCAL_PREFIX_BYTES: u8 =
     bytes_needed(AGGREGATED_TPROXY_MAX_CHANNELS);
+
+/// Error code a pool answers an open with while it holds a future template but not yet the
+/// prev-hash that activates it, a state that lasts until the next `SetNewPrevHash`.
+pub(crate) const ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY: &str = "template-not-ready";
+
+/// Waits before each time an open refused with
+/// [`ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY`] is sent again; once they are used up, the
+/// refusal is handled like any other. They add up to 750 ms, which covers a pool handing a new
+/// template to all its channels, well within the channel-open timeout.
+pub(crate) const TEMPLATE_NOT_READY_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
 
 /// Maximum number of channels managed by the per-downstream
 /// [`ExtranonceAllocator`] built in non-aggregated mode. Each downstream
@@ -173,6 +189,9 @@ pub struct ChannelManager {
     /// Entries are removed when their upstream channel opens. In aggregated mode, buffering ends
     /// when the shared upstream channel becomes connected; later requests are opened immediately.
     pub pending_downstream_channels: SharedMap<DownstreamId, PendingChannelRequest>,
+    /// `OpenExtendedMiningChannel` requests sent upstream and not answered yet, with how many times
+    /// each was sent again after a `template-not-ready` refusal.
+    upstream_open_requests: SharedMap<RequestId, (OpenExtendedMiningChannelOwned, u8)>,
     /// Map of active extended channels by channel ID.
     /// In aggregated mode, the shared upstream channel is stored under AGGREGATED_CHANNEL_ID.
     /// In non-aggregated mode, each downstream has its own channel with its assigned ID.
@@ -342,6 +361,44 @@ impl ChannelManager {
             })
     }
 
+    /// Sends `open` to the upstream again after `delay`, without holding up the message loop. The
+    /// sender belongs to this upstream connection, so nothing reaches another upstream if this one
+    /// ends in the meantime.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn send_open_upstream_after(
+        &self,
+        open: OpenExtendedMiningChannelOwned,
+        delay: Duration,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        let message = MiningOwned::OpenExtendedMiningChannel(open);
+        let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
+            .map_err(TproxyError::shutdown)?;
+        let upstream_sender = self.channel_manager_io.upstream_sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            // Fails only once this upstream connection is gone, which ends the open anyway.
+            let _ = upstream_sender.send(sv2_frame).await;
+        });
+        Ok(())
+    }
+
+    async fn send_open_upstream(
+        &self,
+        open: OpenExtendedMiningChannelOwned,
+    ) -> TproxyResult<(), error::ChannelManager> {
+        let message = MiningOwned::OpenExtendedMiningChannel(open);
+        let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
+            .map_err(TproxyError::shutdown)?;
+        self.channel_manager_io
+            .upstream_sender
+            .send(sv2_frame)
+            .await
+            .map_err(|e| {
+                error!("Failed to send open channel message to upstream: {:?}", e);
+                TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
+            })
+    }
+
     async fn reject_downstream_channel_request(
         &self,
         request_id: RequestId,
@@ -493,6 +550,7 @@ impl ChannelManager {
             required_extensions,
             max_past_jobs,
             pending_downstream_channels: SharedMap::new(),
+            upstream_open_requests: SharedMap::new(),
             extended_channels: SharedMap::new(),
             sv1_advertised_extranonce_prefixes: SharedMap::new(),
             group_channels: SharedMap::new(),
@@ -833,17 +891,9 @@ impl ChannelManager {
                     open_channel_msg
                 );
 
-                let message = MiningOwned::OpenExtendedMiningChannel(open_channel_msg);
-                let sv2_frame = OutboundFrame::from_message(AnyMessageOwned::Mining(message))
-                    .map_err(TproxyError::shutdown)?;
-                self.channel_manager_io
-                    .upstream_sender
-                    .send(sv2_frame)
-                    .await
-                    .map_err(|e| {
-                        error!("Failed to send open channel message to upstream: {:?}", e);
-                        TproxyError::fallback(TproxyErrorKind::ChannelErrorSender)
-                    })?;
+                self.upstream_open_requests
+                    .insert(open_channel_msg.request_id, (open_channel_msg.clone(), 0));
+                self.send_open_upstream(open_channel_msg).await?;
             }
             MiningOwned::SubmitSharesExtended(mut m) => {
                 if self.mode.is_aggregated()
@@ -2142,6 +2192,119 @@ mod tests {
             max_target: [0xff; 32].into(),
             min_extranonce_size,
         })
+    }
+
+    fn refusal(request_id: u32, error_code: &str) -> OpenMiningChannelErrorOwned {
+        OpenMiningChannelErrorOwned {
+            request_id,
+            error_code: error_code.to_string().try_into().unwrap(),
+        }
+    }
+
+    // Sends a downstream open through the channel manager and returns how many frames went
+    // upstream.
+    async fn open_upstream(manager: &ChannelManager, io: &TestIo, request_id: u32) -> usize {
+        io.downstream_sender
+            .send((open_channel_request(request_id, 4), None))
+            .await
+            .unwrap();
+        Arc::new(manager.clone())
+            .handle_downstream_message()
+            .await
+            .unwrap();
+        std::iter::from_fn(|| io.upstream_receiver.try_recv().ok()).count()
+    }
+
+    // A template-not-ready refusal is sent again to the same upstream after each retry delay, and
+    // only a refusal after the last one is handled like any refusal, by falling back.
+    #[tokio::test(start_paused = true)]
+    async fn template_not_ready_is_retried_on_the_same_upstream() {
+        for mode in [TproxyMode::NonAggregated, TproxyMode::Aggregated] {
+            let (mut manager, io) = channel_manager_with_test_io(mode);
+            assert_eq!(open_upstream(&manager, &io, 7).await, 1);
+
+            for delay in TEMPLATE_NOT_READY_RETRY_DELAYS {
+                manager
+                    .handle_open_mining_channel_error(
+                        None,
+                        refusal(7, ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY),
+                        None,
+                    )
+                    .await
+                    .expect("a template-not-ready refusal is retried, not a fallback");
+                tokio::time::sleep(delay - Duration::from_millis(1)).await;
+                assert!(
+                    io.upstream_receiver.try_recv().is_err(),
+                    "the open waits for its delay"
+                );
+                let resent =
+                    tokio::time::timeout(Duration::from_millis(2), io.upstream_receiver.recv())
+                        .await;
+                assert!(matches!(resent, Ok(Ok(_))), "the open is sent again");
+            }
+
+            let error = manager
+                .handle_open_mining_channel_error(
+                    None,
+                    refusal(7, ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error.action, Action::Fallback));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(io.upstream_receiver.try_recv().is_err());
+            assert!(manager.upstream_open_requests.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn other_refusals_still_fall_back_at_once() {
+        let (mut manager, io) = channel_manager_with_test_io(TproxyMode::NonAggregated);
+        assert_eq!(open_upstream(&manager, &io, 7).await, 1);
+
+        let error = manager
+            .handle_open_mining_channel_error(None, refusal(7, "max-target-out-of-range"), None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error.action, Action::Fallback));
+        assert!(io.upstream_receiver.try_recv().is_err());
+        assert!(manager.upstream_open_requests.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_open_is_no_longer_retried() {
+        let (mut manager, io) = channel_manager_with_test_io(TproxyMode::NonAggregated);
+        assert_eq!(open_upstream(&manager, &io, 7).await, 1);
+        manager
+            .handle_open_mining_channel_error(
+                None,
+                refusal(7, ERROR_CODE_OPEN_MINING_CHANNEL_TEMPLATE_NOT_READY),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(TEMPLATE_NOT_READY_RETRY_DELAYS[0]).await;
+        drain(&io.upstream_receiver);
+
+        manager
+            .handle_open_extended_mining_channel_success(
+                None,
+                OpenExtendedMiningChannelSuccessOwned {
+                    request_id: 7,
+                    channel_id: 42,
+                    target: [0xff; 32].into(),
+                    extranonce_size: 4,
+                    extranonce_prefix: vec![0xaa; 4].try_into().unwrap(),
+                    group_channel_id: 100,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(manager.upstream_open_requests.is_empty());
     }
 
     #[tokio::test]

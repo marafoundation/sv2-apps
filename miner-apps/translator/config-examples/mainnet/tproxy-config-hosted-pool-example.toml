@@ -58,6 +58,14 @@ monitoring_cache_refresh_secs = 15
 # upstream_tcp_keepalive_interval_secs = 10
 # upstream_tcp_keepalive_probes = 3
 
+# Limits on the lines read from each SV1 miner (optional). A miner that sends a longer line, or one
+# with more JSON structural characters (`[`, `{`, `,`, `:` outside strings), is disconnected before
+# the line is decoded. Unset uses 4096 bytes and 64. A mining.configure carrying every extension
+# is about 400 bytes and 26 structural characters; values outside 512..=65536 and 32..=4096 are
+# rejected at startup.
+# sv1_max_line_length = 4096
+# sv1_max_structural_tokens = 64
+
 # Seconds to drain SV1 miners for on SIGTERM/SIGINT (optional). The listener closes and miners
 # are disconnected gradually across the window while the upstream stays up; 0 drops them all at
 # once. Size your supervisor stop timeout (e.g. Kubernetes terminationGracePeriodSeconds) above it.
